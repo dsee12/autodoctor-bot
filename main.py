@@ -844,6 +844,222 @@ async def show_history(message: Message, user_id: int) -> None:
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
 
+def admin_id():
+    value = os.getenv("ADMIN_TELEGRAM_ID")
+    if value is None:
+        try:
+            value = Path(".env.admin").read_text().strip()
+        except OSError:
+            return None
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,15}", value) else None
+
+
+def bind_owner(message):
+    """One-time private invitation. Trust only the sender supplied by Telegram."""
+    if admin_id() or os.getenv("ADMIN_TELEGRAM_ID") is not None:
+        return False
+    sender = message.from_user
+    if (message.chat.type != "private" or message.chat.id != sender.id or sender.is_bot
+            or not sender.username or message.forward_origin or message.sender_chat):
+        return False
+    invite = Path(".env.admin-invite")
+    target = Path(".env.admin")
+    try:
+        valid_until, username = invite.read_text().strip().split()
+        if int(valid_until) <= time.time() or username.casefold() != sender.username.casefold():
+            return False
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd,"w") as out:
+            out.write(str(sender.id))
+        invite.unlink(missing_ok=True)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def admin_keys(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=name, callback_data="adm:" + action) for name, action in row]
+        for row in rows
+    ])
+
+
+HOME = [("📊 Сводка", "home"), ("📩 Открытые", "open:0")]
+ALERT_LOCK = asyncio.Lock()
+
+
+async def alert_admin(bot):
+    async with ALERT_LOCK:
+        owner = admin_id()
+        if not owner:
+            return
+        with db() as conn:
+            rows = conn.execute("""SELECT id FROM tickets WHERE reply IS NULL AND id NOT IN
+                (SELECT ticket FROM admin_alerts WHERE owner=?) ORDER BY id LIMIT 10""", (owner,)).fetchall()
+        for row in rows:
+            number = row[0]
+            try:
+                await bot.send_message(owner, f"📩 Новое обращение №{number}",
+                    reply_markup=admin_keys([(f"Открыть №{number}", f"view:{number}")]), protect_content=True)
+            except Exception as exc:
+                logger.warning("Уведомление администратору (%s)", type(exc).__name__)
+                break
+            with db() as conn:
+                conn.execute("INSERT OR IGNORE INTO admin_alerts VALUES(?,?)", (number,owner))
+
+
+async def dashboard(message, bot):
+    with db() as conn:
+        counts = conn.execute("""SELECT (SELECT COUNT(*) FROM visitors),
+            (SELECT COUNT(*) FROM cars), (SELECT COUNT(*) FROM diagnostics),
+            (SELECT COUNT(*) FROM tickets WHERE reply IS NULL),
+            (SELECT COUNT(*) FROM tickets WHERE reply IS NOT NULL),
+            (SELECT COUNT(DISTINCT uid) FROM subscriptions WHERE ends>? AND refunded=0)""",
+            (time.time(),)).fetchone()
+        gross, refunds = conn.execute("""SELECT COALESCE(SUM(price),0),COALESCE(SUM(price*refunded),0)
+            FROM (SELECT price,refunded FROM passes UNION ALL SELECT 99,refunded FROM subscriptions)""").fetchone()
+        usage = dict(conn.execute("SELECT kind, SUM(n) FROM daily_usage WHERE day=? GROUP BY kind",
+                                  (datetime.now(timezone.utc).date().isoformat(),)))
+    users, cars, checks, opened, closed, active = counts
+    try:
+        stars = await bot.get_my_star_balance(request_timeout=5)
+        balance = f"{stars.amount} ⭐" if not stars.nanostar_amount else f"{stars.amount + stars.nanostar_amount / 1e9:g} ⭐"
+    except Exception:
+        balance = "временно недоступен"
+    await message.answer(
+        f"📊 <b>АвтоДоктор · управление</b>\n\n📩 Открыто {opened} · отвечено {closed}\n"
+        f"👥 Пользователей в базе — {users}\n🚗 Машин — {cars}\n⭐ Действующих подписок PRO — {active}\n\n"
+        f"💰 Баланс Telegram — {balance}\nПлатежи по журналу — {gross} ⭐\nВозвраты — {refunds} ⭐\n"
+        f"После возвратов — {gross-refunds} ⭐\n\n🔍 Записей диагностики — {checks}\n"
+        f"Сегодня по лимитам (UTC)\nТекст {usage.get('text',0)} · Звук {usage.get('sound',0)} · Фото {usage.get('photo',0)}",
+        reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0")]), protect_content=True)
+
+
+def get_ticket(number):
+    with db() as conn:
+        return conn.execute("SELECT * FROM tickets WHERE id=?", (number,)).fetchone()
+
+
+async def inbox(message, kind, page):
+    closed = kind == "done"
+    with db() as conn:
+        rows = conn.execute("""SELECT id, created FROM tickets WHERE (reply IS NOT NULL)=?
+                               ORDER BY id DESC LIMIT 7 OFFSET ?""", (closed, page*6)).fetchall()
+    buttons = [[(f"№{r['id']}  ·  {r['created'][:16]}", f"view:{r['id']}")] for r in rows[:6]]
+    nav = []
+    if page:
+        nav.append(("← Назад", f"{kind}:{page-1}"))
+    if len(rows)>6:
+        nav.append(("Далее →", f"{kind}:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    title = "🗂 Отвеченные" if closed else "📩 Открытые"
+    await message.answer(title + (" · нет обращений" if not rows else f" · стр. {page+1}"),
+                         reply_markup=admin_keys(*buttons, HOME), protect_content=True)
+
+
+class Operator(StatesGroup):
+    draft = State()
+    confirm = State()
+
+
+@router.message(Command("myid"))
+async def my_id(message: Message, state: FSMContext):
+    await state.clear()
+    bind_owner(message)
+    if admin_id() == message.from_user.id:
+        await message.answer("✅ Доступ к управлению активен. Открой /admin.")
+    await message.answer(f"Твой Telegram ID\n<code>{message.from_user.id}</code>\nНажми на номер, чтобы скопировать.",
+                         protect_content=True)
+
+
+@router.message(Command("admin"))
+async def admin_panel(message: Message, state: FSMContext, bot: Bot):
+    bind_owner(message)
+    if message.from_user.id != admin_id():
+        return await message.answer("Доступ закрыт.")
+    await state.clear()
+    await dashboard(message, bot)
+    await alert_admin(bot)
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    owner = admin_id()
+    if not owner or callback.from_user.id != owner or callback.message.chat.id != owner:
+        return await callback.answer("Доступ закрыт.", show_alert=True)
+    await callback.answer()
+    msg = callback.message
+    action, _, val = callback.data[4:].partition(":")
+    if action == "send":
+        draft = await state.get_data()
+        if await state.get_state()!=Operator.confirm.state or draft.get("nonce")!=val:
+            return await msg.answer("Это подтверждение устарело. Открой /admin.")
+        row = get_ticket(draft["number"])
+        if not row or row["reply"] is not None:
+            await state.clear()
+            return await msg.answer("Обращение уже закрыто.", reply_markup=admin_keys(HOME))
+        try:
+            await bot.send_message(row["uid"], f"💬 Поддержка · №{row['id']}\n{draft['body']}",
+                                   parse_mode=None, disable_web_page_preview=True)
+        except Exception:
+            return await msg.answer("Ответ не доставлен. Обращение осталось открытым.")
+        with db() as conn:
+            conn.execute("UPDATE tickets SET reply=? WHERE id=? AND reply IS NULL", (draft["body"],row["id"]))
+        await state.clear()
+        await backup()
+        return await msg.answer("✅ Ответ отправлен. Обращение закрыто.", reply_markup=admin_keys(HOME))
+    await state.clear()
+    if action == "home":
+        return await dashboard(msg, bot)
+    if not re.fullmatch(r"[0-9]{1,12}",val):
+        return
+    number = int(val)
+    if action in ("open","done"):
+        return await inbox(msg,action,number)
+    row = get_ticket(number)
+    if not row:
+        return await msg.answer("Обращение не найдено.")
+    if action == "reply" and row["reply"] is None:
+        await state.set_state(Operator.draft)
+        await state.update_data(number=number)
+        return await msg.answer(f"Напиши ответ на №{number}. Перед отправкой покажу его тебе. Отмена — /cancel.")
+    text = f"📩 №{number} · {row['created'][:16]}\n\n{row['body']}"
+    keys = [HOME]
+    if row["reply"] is None:
+        keys.insert(0,[("💬 Ответить",f"reply:{number}")])
+    await msg.answer(text, parse_mode=None, disable_web_page_preview=True,
+                     protect_content=True, reply_markup=admin_keys(*keys))
+    if row["reply"] is not None:
+        await msg.answer("Ответ\n" + row["reply"], parse_mode=None, disable_web_page_preview=True, protect_content=True)
+
+
+@router.message(Operator.draft, F.text, NOT_MENU)
+async def reply_draft(message: Message, state: FSMContext):
+    if message.from_user.id != admin_id():
+        return await state.clear()
+    if not 1 <= len(message.text.strip()) <= 3000:
+        return await message.answer("Ответ должен содержать от 1 до 3000 символов.")
+    number = (await state.get_data())["number"]
+    nonce = os.urandom(10).hex()
+    await state.update_data(nonce=nonce, body=message.text.strip())
+    await state.set_state(Operator.confirm)
+    await message.answer(f"Ответ от имени бота на №{number}\n\n{message.text.strip()}",
+        parse_mode=None, protect_content=True, disable_web_page_preview=True,
+        reply_markup=admin_keys([("Отправить",f"send:{nonce}"),("Изменить",f"reply:{number}")],
+                                [("Отменить","home")]))
+
+
+async def remember_user(handler, event, data):
+    if event.chat.type == "private" and event.from_user and not event.from_user.is_bot:
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO visitors VALUES(?)", (event.from_user.id,))
+    return await handler(event, data)
+
+
+router.message.outer_middleware(remember_user)
+
+
 class Maintenance(StatesGroup):
     plan = State()
 
@@ -865,6 +1081,10 @@ def init_features(conn):
         CREATE TABLE IF NOT EXISTS agreements(uid INTEGER PRIMARY KEY, accepted INTEGER, hold INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, body TEXT, created TEXT, reply TEXT);
+        CREATE TABLE IF NOT EXISTS admin_alerts(ticket INTEGER,owner INTEGER,PRIMARY KEY(ticket,owner));
+        CREATE TABLE IF NOT EXISTS visitors(uid INTEGER PRIMARY KEY);
+        INSERT OR IGNORE INTO visitors SELECT user_id FROM cars UNION SELECT user_id FROM user_settings
+            UNION SELECT uid FROM passes UNION SELECT uid FROM subscriptions UNION SELECT uid FROM tickets;
         CREATE INDEX IF NOT EXISTS passes_owner ON passes(uid,paid);
     """)
 
@@ -957,6 +1177,7 @@ async def notify_due(bot):
 async def reminders(bot):
     while True:
         try:
+            await alert_admin(bot)
             await notify_due(bot)
         except Exception as exc:
             logger.warning("Проверка ТО (%s)", type(exc).__name__)
@@ -1157,6 +1378,8 @@ async def request_support(message: Message, state: FSMContext):
 
 @router.message(PaymentHelp.text, F.text, NOT_MENU, ~F.text.startswith("/"))
 async def ticket(message: Message, state: FSMContext):
+    if len(message.text)>1500:
+        return await message.answer("Сократи обращение до 1500 символов.")
     with db() as conn:
         number = conn.execute("INSERT INTO tickets(uid,body,created) VALUES(?,?,?)",
                               (message.from_user.id,message.text[:1500],now_iso())).lastrowid
@@ -1164,6 +1387,8 @@ async def ticket(message: Message, state: FSMContext):
     await backup()
     logger.warning("Новое обращение по оплате №%d. Для просмотра python support.py", number)
     await message.answer(f"Обращение №{number} зарегистрировано. Ответ придёт сюда.", reply_markup=main_keyboard())
+    if admin_id():
+        await alert_admin(message.bot)
 
 
 @router.message(Command("export"))
@@ -1192,6 +1417,8 @@ async def export_history(message: Message, state: FSMContext):
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
+    if message.from_user.id == admin_id():
+        await message.answer("Управление ботом — /admin")
     await message.answer(
         "Привет! Я <b>АвтоДоктор</b> 🚗\n\n"
         "Здесь можно вести гараж, записывать обслуживание и сохранять обращения "
