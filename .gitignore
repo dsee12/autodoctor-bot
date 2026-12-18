@@ -1,0 +1,9 @@
+__pycache__/
+*.db
+*.db-*
+*.sqlite*
+*.log
+.env*
+.venv/
+autodoctor_media/
+main_old.py

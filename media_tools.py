@@ -1,0 +1,54 @@
+"""Bounded local audio measurements and metadata-free photo previews."""
+import base64
+import io
+import subprocess
+import numpy as np
+from PIL import Image, ImageOps
+
+RATE = 16000
+SECONDS = 20
+
+
+def preview(path):
+    with Image.open(path, formats=("JPEG", "PNG", "WEBP")) as img:
+        if img.width * img.height > 16_000_000 or min(img.size) < 80:
+            raise ValueError("image size")
+        img.thumbnail((1280, 1280))
+        out = io.BytesIO()
+        ImageOps.exif_transpose(img).convert("RGB").save(out, "JPEG", quality=85)
+        return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+def sound(path):
+    import imageio_ffmpeg
+    with open(path, "rb") as src:
+        pcm = subprocess.run([
+            imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin",
+            "-protocol_whitelist", "pipe", "-threads", "1", "-i", "pipe:0",
+            "-vn", "-t", str(SECONDS), "-ac", "1", "-ar", str(RATE),
+            "-f", "s16le", "pipe:1"
+        ], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=18, check=True).stdout
+    return measure(np.frombuffer(pcm, dtype="<i2").astype(float) / 32768)
+
+
+def measure(samples):
+    if len(samples) < RATE * 2:
+        return "Слишком короткая запись. Нужно от 2 секунд."
+    if np.sqrt(np.mean(samples**2)) < .003:
+        return "Слишком тихо для оценки спектра."
+    if np.mean(abs(samples) > .995) > .01:
+        return "Перегрузка микрофона. Запиши звук с большего расстояния."
+    frames = samples[:len(samples)//1600*1600].reshape(-1, 1600)
+    power = abs(np.fft.rfft(frames * np.hanning(1600))) ** 2
+    power[:, :4] = 0
+    spectrum = np.median(power, axis=0)
+    peak = int(spectrum.argmax())
+    summary = f"Измерено {len(frames)/10:.1f} с. "
+    if spectrum.sum() < 1e-6 or spectrum[peak] < spectrum.sum() * .08:
+        return summary + "Устойчивого выраженного тона не выделено."
+    stable = np.mean(abs(power.argmax(axis=1)-peak) <= 2)
+    if stable < .55:
+        return summary + "Основная частота меняется."
+    kind = "Высокий тон, похожий на свист" if peak >= 100 else "Устойчивый тон"
+    return summary + f"{kind} около {peak*10} Гц. Источник звука по частоте определить нельзя."
