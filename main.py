@@ -12,6 +12,7 @@
 База данных совместима с предыдущей версией (те же таблицы), данные сохранятся.
 """
 import asyncio
+import aiohttp
 import html
 import logging
 import os
@@ -471,6 +472,52 @@ SYMPTOM_RULES = [
 ]
 
 
+async def analyze_with_groq(symptoms: str, car) -> Optional[str]:
+    """Дополняет текстовую диагностику через Groq; при сбое возвращает None."""
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return None
+    payload = {
+        "model": "openai/gpt-oss-20b",
+        "messages": [
+            {"role": "system", "content":
+             "Ты помощник по предварительной автомобильной диагностике. Отвечай по-русски и кратко. "
+             "Укажи вероятные причины, безопасные проверки и что уточнить. "
+             "Не выдавай предположения за диагноз и не утверждай, что слышал звук. "
+             "При риске тормозам, рулевому управлению, перегреве, давлению масла, "
+             "утечке топлива или дыме советуй прекратить движение и обратиться за помощью."},
+            {"role": "user", "content":
+             f"Автомобиль: {car['make']} {car['model']}, год {car['year']}, "
+             f"двигатель {car['engine']}, пробег {car['mileage']} км. "
+             f"Симптомы: {symptoms}"},
+        ],
+        "temperature": 0.2,
+        "max_completion_tokens": 550,
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=35)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            ) as response:
+                if response.status != 200:
+                    logger.warning("Groq API вернул HTTP %s", response.status)
+                    return None
+                data = await response.json()
+        answer = data["choices"][0]["message"]["content"].strip()
+        if not answer:
+            return None
+        return ("🧠 <b>Предварительный AI-анализ (Groq)</b>\n"
+                f"{esc(answer)}\n\n"
+                "⚠️ Это справочная оценка по описанию, не окончательный диагноз. "
+                "При опасных симптомах прекрати движение и обратись в сервис.")
+    except Exception:
+        logger.exception("Ошибка обращения к Groq API")
+        return None
+
+
 def analyze_symptoms(text: str) -> str:
     """Возвращает текст с подсказкой по описанию симптомов."""
     low = (text or "").lower()
@@ -557,7 +604,9 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             return
 
     symptoms = data.get("symptoms", "")
-    analysis = analyze_symptoms(symptoms)
+    analysis = await analyze_with_groq(symptoms, car)
+    if not analysis:
+        analysis = analyze_symptoms(symptoms)
     with db() as conn:
         conn.execute(
             """INSERT INTO diagnostics(
