@@ -640,6 +640,12 @@ async def show_history(message: Message, user_id: int) -> None:
         text += "\n<b>Обслуживание:</b>\n"
         for s in service:
             name = " ".join(x for x in [s["make"], s["model"]] if x) or s["name"]
+            text += f"• {esc(name)} — {esc(s['date'])}\n"
+            text += f"  {esc(s['title'])}\n"
+            if s["mileage"]:
+                text += f"  Пробег: {fmt_km(s['mileage'])}\n"
+            if s["details"]:
+                text += f"  {esc(s['details'][:180])}\n"
     await send_long(message, text, reply_markup=main_keyboard())
 
 
