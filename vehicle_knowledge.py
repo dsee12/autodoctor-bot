@@ -95,24 +95,22 @@ def find_vehicle_issues(
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
+        # Встроенная lower() в SQLite не меняет регистр кириллицы.
+        conn.create_function("casefold", 1, str.casefold)
         candidates = conn.execute(
             """SELECT * FROM vehicle_issues
-               WHERE lower(make)=lower(?) AND lower(model)=lower(?) AND status='active'
+               WHERE casefold(make)=? AND casefold(model)=? AND status='active'
+                 AND (? IS NULL OR year_from IS NULL OR year_from <= ?)
+                 AND (? IS NULL OR year_to IS NULL OR year_to >= ?)
                ORDER BY CASE evidence_type
                    WHEN 'recall' THEN 0 WHEN 'tsb' THEN 1
                    WHEN 'manufacturer' THEN 2 ELSE 3 END,
-                   updated_at DESC
-               LIMIT 100""",
-            (make, model),
+                   updated_at DESC""",
+            (make.casefold(), model.casefold(), year, year, year, year),
         ).fetchall()
 
     for row in candidates:
         item = dict(row)
-        if year is not None:
-            if item["year_from"] is not None and year < item["year_from"]:
-                continue
-            if item["year_to"] is not None and year > item["year_to"]:
-                continue
         if item["engine"] and engine and _norm(item["engine"]) not in engine:
             continue
         # Название узла и признаки важнее общего описания кампании.
