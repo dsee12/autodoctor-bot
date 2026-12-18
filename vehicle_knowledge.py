@@ -51,8 +51,9 @@ def init_vehicle_knowledge(conn: sqlite3.Connection) -> None:
 # Словари понятий помогают сопоставлять русское описание водителя
 # с немецкими формулировками официальных кампаний KBA.
 _SYNONYM_GROUPS = (
-    {"ремень", "ремни", "ремня", "ремнем", "ремням", "gurt", "gurte", "gurtband", "sicherheitsgurt", "sicherheitsgurte", "sicherheitsgurtband", "gurtschloss", "gurtverschluss", "seatbelt", "seatbelts", "sicherheitsgurtschloss"},
+    {"ременьбезопасности", "gurtschlosses", "sicherheitsgurtes", "gurt", "gurte", "gurtband", "sicherheitsgurt", "sicherheitsgurte", "sicherheitsgurtband", "gurtschloss", "gurtverschluss", "seatbelt", "seatbelts", "sicherheitsgurtschloss"},
     {"замок", "защелка", "застежка", "фиксируется", "расстегивается", "verschluss", "schloss", "buckle", "locking"},
+    {"цепь", "цепи", "цепью", "steuerkette", "kettenspanner", "kettenspannerfunktion"},
     {"тормоз", "тормоза", "тормозной", "bremsen", "bremse", "bremsanlage", "brake", "brakes"},
     {"руль", "рулевое", "руления", "lenkung", "lenkrad", "steering"},
     {"подушка", "подушки", "airbag", "airbags"},
@@ -70,7 +71,9 @@ _SYNONYM_LOOKUP = {word: group for group in _SYNONYM_GROUPS for word in group}
 
 def _search_terms(value: Any) -> set[str]:
     """Токены и их русские/немецкие/английские автомобильные эквиваленты."""
-    words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(value or "").lower()))
+    text = str(value or "").casefold().replace("ё", "е")
+    text = re.sub(r"\bрем(?:ень|н(?:я|и|ем|ей|ями|ям|ях))\s+безопасности\b", "ременьбезопасности", text)
+    words = set(re.findall(r"[a-zа-яäöü0-9]{4,}", text))
     expanded = set(words)
     for word in words:
         expanded.update(_SYNONYM_LOOKUP.get(word, ()))
@@ -97,16 +100,22 @@ def find_vehicle_issues(
         conn.row_factory = sqlite3.Row
         candidates = conn.execute(
             """SELECT * FROM vehicle_issues
-               WHERE lower(make)=lower(?) AND lower(model)=lower(?) AND status='active'
+               WHERE lower(make)=lower(?) AND status='active'
                ORDER BY CASE evidence_type
                    WHEN 'recall' THEN 0 WHEN 'tsb' THEN 1
                    WHEN 'manufacturer' THEN 2 ELSE 3 END,
                    updated_at DESC
-               LIMIT 100""",
-            (make, model),
+               """,
+            (make,),
         ).fetchall()
 
+    def model_key(name):
+        return re.sub(r"[\s‐‑–-]+", "", name.casefold())
+
+    target = model_key(model)
     for row in candidates:
+        if not target or target not in {model_key(part) for part in row["model"].split(",")}:
+            continue
         item = dict(row)
         if year is not None:
             if item["year_from"] is not None and year < item["year_from"]:
@@ -137,7 +146,7 @@ def find_vehicle_issues(
 
 
 def format_vehicle_issues(issues: list[dict]) -> str:
-    """Формирует компактный контекст для модели, сохраняя тип и источник."""
+    """Формирует компактный контекст для модели, без ссылок и названий источников."""
     if not issues:
         return ""
     parts = []
@@ -150,8 +159,6 @@ def format_vehicle_issues(issues: list[dict]) -> str:
             f"узел: {item['component']}. Сведения: {item['known_issue']}. "
             f"Признаки: {item['symptoms']}. Возможные причины: {item.get('likely_causes') or 'не указаны'}. "
             f"Проверки: {item.get('checks') or 'не указаны'}. "
-            f"Тип источника: {item['evidence_type']}; источник: {item['source_title']} "
-            f"({item['source_url']}); дата: {item.get('source_date') or 'не указана'}; "
             f"уровень подтверждения: {item['confidence']}."
         )
     return "\n".join(parts)
