@@ -42,7 +42,7 @@ async def analyze_audio(
 ) -> dict[str, Any]:
     check_token(authorization)
     suffix = Path(file.filename or "recording.bin").suffix.lower()
-    allowed = {".wav", ".mp3", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".webm"}
+    allowed = {".wav", ".mp3", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".webm", ".mp4", ".mov"}
     if suffix not in allowed:
         raise HTTPException(status_code=415, detail="Unsupported audio format")
 
@@ -60,7 +60,7 @@ async def analyze_audio(
         source.write_bytes(raw)
         try:
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe", "-i", str(source), "-vn", "-t", "20",
                  "-ac", "1", "-ar", "16000", str(converted)],
                 check=True, capture_output=True, timeout=45,
             )

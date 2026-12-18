@@ -1,0 +1,6 @@
+__pycache__/
+*.db*
+.env*
+autodoctor_media/
+.venv/
+.ruff_cache/

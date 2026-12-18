@@ -105,13 +105,6 @@ def main() -> None:
         added, skipped = import_recalls(args.db, args.make, args.model, args.year, args.apply)
     except HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "неизвестен"
-        detail = ""
-        if exc.response is not None:
-            try:
-                payload = exc.response.json()
-                detail = str(payload.get("message") or payload.get("Message") or "")
-            except ValueError:
-                detail = exc.response.text[:300]
         if status == 400:
             print(
                 f"Для {args.make} {args.model} {args.year} пока нет доступных записей."
