@@ -1076,6 +1076,8 @@ def init_features(conn):
             charge TEXT PRIMARY KEY, uid INTEGER NOT NULL, paid INTEGER, ends INTEGER,
             initial INTEGER, refunded INTEGER DEFAULT 0, stopped INTEGER DEFAULT 0);
         CREATE INDEX IF NOT EXISTS subscription_owner ON subscriptions(uid, ends);
+        CREATE TABLE IF NOT EXISTS personal_limits(
+            uid INTEGER PRIMARY KEY, daily INTEGER NOT NULL CHECK(daily BETWEEN 1 AND 100));
         CREATE TABLE IF NOT EXISTS daily_usage(
             uid INTEGER, kind TEXT, day TEXT, n INTEGER, PRIMARY KEY(uid,kind,day));
         CREATE TABLE IF NOT EXISTS agreements(uid INTEGER PRIMARY KEY, accepted INTEGER, hold INTEGER DEFAULT 0);
@@ -1205,7 +1207,17 @@ def expiry(uid):
     return max(until, recurring or 0)
 
 
+def personal_limit(uid):
+    with db() as conn:
+        row = conn.execute("SELECT daily FROM personal_limits WHERE uid=?", (uid,)).fetchone()
+    return row[0] if row else None
+
+
 def allowance(uid, kind):
+    if kind in ("text", "sound", "photo"):
+        custom = personal_limit(uid)
+        if custom is not None:
+            return custom
     return LIMITS[kind][int(not price() or expiry(uid) > time.time())]
 
 
@@ -1260,6 +1272,10 @@ async def plus(message: Message, state: FSMContext):
             "Результаты предварительные. Для звука оценивается спектр, для фото — видимые признаки. "
             "Сервис работает в тестовом режиме, возможны перерывы. "
             "Вопросы об оплате, недоступности услуги и возвратах — /paysupport.\n")
+    custom = personal_limit(uid)
+    if custom:
+        text += (f"\n🎁 Твой персональный лимит — по {custom} проверок в сутки для текста, звука и фото. "
+                 "Он действует и без PRO.\n")
     markup = None
     if until > time.time():
         text += "\n✅ Доступ до " + datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
