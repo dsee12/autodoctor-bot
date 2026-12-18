@@ -120,4 +120,4 @@ def format_vehicle_issues(issues: list[dict]) -> str:
             f"({item['source_url']}); дата: {item.get('source_date') or 'не указана'}; "
             f"уровень подтверждения: {item['confidence']}."
         )
-    return "\\n".join(parts)
+    return "\n".join(parts)
