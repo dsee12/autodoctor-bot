@@ -48,6 +48,35 @@ def init_vehicle_knowledge(conn: sqlite3.Connection) -> None:
     )
 
 
+# Словари понятий помогают сопоставлять русское описание водителя
+# с немецкими формулировками официальных кампаний KBA.
+_SYNONYM_GROUPS = (
+    {"ремень", "ремни", "ремня", "ремнем", "ремням", "gurt", "gurte", "gurtband", "sicherheitsgurt", "sicherheitsgurte", "sicherheitsgurtband", "gurtschloss", "gurtverschluss", "seatbelt", "seatbelts", "sicherheitsgurtschloss"},
+    {"замок", "защелка", "застежка", "фиксируется", "расстегивается", "verschluss", "schloss", "buckle", "locking"},
+    {"тормоз", "тормоза", "тормозной", "bremsen", "bremse", "bremsanlage", "brake", "brakes"},
+    {"руль", "рулевое", "руления", "lenkung", "lenkrad", "steering"},
+    {"подушка", "подушки", "airbag", "airbags"},
+    {"двигатель", "мотор", "двигателя", "motor", "engine"},
+    {"топливо", "бензин", "дизель", "топливный", "kraftstoff", "fuel", "diesel", "benzin"},
+    {"проводка", "провод", "провода", "короткое", "замыкание", "kabel", "kabelbaum", "kurzschluss", "elektrik", "wiring"},
+    {"шаровая", "опора", "подвеска", "kugelgelenk", "tragge", "suspension", "balljoint"},
+    {"дверь", "двери", "дверной", "tuer", "tur", "schiebetuer", "door", "doors"},
+    {"перегрев", "температура", "горячий", "ueberhitzung", "uberhitzung", "overheating", "temperature"},
+    {"пожар", "возгорание", "огонь", "brand", "feuer", "fire"},
+    {"колесо", "колеса", "шина", "шины", "reifen", "rad", "wheel", "tire", "tyre"},
+)
+_SYNONYM_LOOKUP = {word: group for group in _SYNONYM_GROUPS for word in group}
+
+
+def _search_terms(value: Any) -> set[str]:
+    """Токены и их русские/немецкие/английские автомобильные эквиваленты."""
+    words = set(re.findall(r"[a-zа-яё0-9]{4,}", str(value or "").lower()))
+    expanded = set(words)
+    for word in words:
+        expanded.update(_SYNONYM_LOOKUP.get(word, ()))
+    return expanded
+
+
 def find_vehicle_issues(
     db_path: str | Path, car: Any, symptoms: str, limit: int = 5
 ) -> list[dict]:
@@ -61,9 +90,7 @@ def find_vehicle_issues(
     year_match = re.search(r"\d{4}", year_text)
     year = int(year_match.group()) if year_match else None
     engine = _norm(car["engine"])
-    symptom_words = {
-        word for word in re.findall(r"[a-zа-я0-9]{4,}", str(symptoms or "").lower())
-    }
+    symptom_words = _search_terms(symptoms)
     rows: list[dict] = []
 
     with sqlite3.connect(db_path) as conn:
@@ -88,14 +115,21 @@ def find_vehicle_issues(
                 continue
         if item["engine"] and engine and _norm(item["engine"]) not in engine:
             continue
-        searchable = " ".join(
-            str(item.get(key) or "")
-            for key in ("component", "symptoms", "known_issue", "likely_causes")
-        ).lower()
-        overlap = len(symptom_words.intersection(
-            set(re.findall(r"[a-zа-я0-9]{4,}", searchable))
-        ))
-        item["_score"] = overlap
+        # Название узла и признаки важнее общего описания кампании.
+        component_terms = _search_terms(item.get("component"))
+        symptom_terms = _search_terms(item.get("symptoms"))
+        issue_terms = _search_terms(item.get("known_issue"))
+        cause_terms = _search_terms(item.get("likely_causes"))
+        score = (
+            4 * len(symptom_words & component_terms)
+            + 3 * len(symptom_words & symptom_terms)
+            + 2 * len(symptom_words & issue_terms)
+            + len(symptom_words & cause_terms)
+        )
+        # Не передаём модели отзывные кампании, не связанные с описанным симптомом.
+        if score <= 0:
+            continue
+        item["_score"] = score
         rows.append(item)
 
     rows.sort(key=lambda item: (item["_score"], item["updated_at"]), reverse=True)
