@@ -201,6 +201,28 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1200 Гц", media.sound(p))
 
     @patch.dict(os.environ, {"PLUS_STARS":"99", "GROQ_API_KEY":""})
+    async def test_personal_limits(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO personal_limits VALUES(1,100)")
+        m.init_db()
+        self.assertEqual([m.allowance(1,k) for k in m.LIMITS],[100,100,100,1])
+        self.assertEqual([m.allowance(2,k) for k in m.LIMITS],[3,1,1,1])
+        self.assertEqual(m.expiry(1),0)
+        await m.plus(self.msg, AsyncMock())
+        self.assertIn("по 100", self.msg.answer.await_args.args[0])
+        day = datetime.now(timezone.utc).date().isoformat()
+        with m.db() as conn:
+            conn.execute("INSERT INTO daily_usage VALUES(?,?,?,99)",(1,"text",day))
+        state = AsyncMock()
+        state.get_data.return_value = {"car_id":1,"symptoms":"шум на ходу"}
+        self.msg.caption = None
+        with patch.object(m, "extract_media", return_value=None):
+            for _ in range(2):
+                await m.save_diagnosis(self.msg, state, AsyncMock())
+        self.assertEqual(m.used(1,"text",day),100)
+        self.assertIn("лимит", self.msg.answer.await_args.args[0])
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99", "GROQ_API_KEY":""})
     async def test_daily_quota(self):
         state = AsyncMock()
         state.get_data.return_value = {"car_id":1,"symptoms":"шум на ходу"}
