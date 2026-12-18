@@ -56,7 +56,6 @@ MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "autodoctor_media"))
 MEDIA_DIR.mkdir(exist_ok=True)
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024  # лимит Telegram Bot API на скачивание
-MAX_CARS = 10
 MAX_TEXT = 500
 MAX_KM = 3_000_000
 ALLOWED_SUFFIXES = {
@@ -84,11 +83,11 @@ BTN_HISTORY = "📚 История"
 BTN_HELP = "ℹ️ Помощь"
 BTN_CANCEL = "❌ Отмена"
 BTN_PLAN = "🔔 Следующее ТО"
-BTN_PLUS = "⭐ Плюс"
+BTN_PLUS = "⭐ PRO"
 BTN_SOUND = "🎙 Звук"
 BTN_PHOTO = "📸 Фото"
-MENU_BUTTONS = {BTN_PLAN, BTN_PLUS, BTN_SOUND, BTN_PHOTO, BTN_GARAGE, BTN_ADD, BTN_SERVICE, BTN_DIAG, BTN_HISTORY, BTN_HELP}
-NOT_MENU = ~F.text.in_(MENU_BUTTONS)  # кнопки меню прерывают любой сценарий
+MENU_BUTTONS = {BTN_CANCEL, "⭐ Плюс", BTN_PLAN, BTN_PLUS, BTN_SOUND, BTN_PHOTO, BTN_GARAGE, BTN_ADD, BTN_SERVICE, BTN_DIAG, BTN_HISTORY, BTN_HELP}
+NOT_MENU = ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")  # кнопки меню прерывают любой сценарий
 
 CAR_FIELDS = {
     "name": "Название",
@@ -635,6 +634,15 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
 
     saved_path, media_type = "", ""
     media = extract_media(message)
+    uid = message.from_user.id
+    day = datetime.now(timezone.utc).date().isoformat()
+    kind = ("photo" if media[2] in {".jpg", ".jpeg", ".png", ".webp"} else "sound") if media else "text"
+    if used(uid, kind, day) >= allowance(uid, kind):
+        if any(re.search(rule, (message.caption or "").lower()) for rule, _ in CRITICAL_RULES):
+            await message.answer("🚨 Остановись в безопасном месте и обратись за помощью.")
+        await state.clear()
+        return await message.answer("Дневной лимит этого вида проверок исчерпан. Обновление в 00:00 UTC. Тарифы — /terms.",
+                                    reply_markup=main_keyboard())
     if media:
         file_id, media_type, suffix, size = media
         if data.get("mode") == BTN_SOUND and suffix in {".jpg", ".jpeg", ".png", ".webp"}:
@@ -693,11 +701,14 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
     analysis = None
     if symptoms or image:
         analysis = await analyze_with_groq(symptoms, car, image, measurement)
+    count_check = not media or bool(image and analysis) or bool(measurement.startswith("Измерено"))
     if image and not analysis and symptoms:
         analysis = await analyze_with_groq(symptoms, car)
         note = "📸 Фото не распознано. Оценка только по описанию."
     if image and not analysis:
         note = "📸 Снимок сохранён. Распознавание сейчас недоступно."
+    if not count_check:
+        note += " Лимит не списан."
     if analysis:
         analysis = prefix + analysis
     elif symptoms:
@@ -708,6 +719,9 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         analysis = esc(note) + "\n\n" + analysis
     analysis = "🚗 <b>" + esc(car_label(car)) + "</b>\n" + analysis
     with db() as conn:
+        if count_check:
+            conn.execute("""INSERT INTO daily_usage VALUES(?,?,?,1)
+                ON CONFLICT(uid,kind,day) DO UPDATE SET n=n+1""", (uid,kind,day))
         conn.execute(
             """INSERT INTO diagnostics(
                    user_id,car_id,symptoms,media_path,media_type,status,created_at,analysis
@@ -842,6 +856,15 @@ def init_features(conn):
         CREATE TABLE IF NOT EXISTS passes (
           charge TEXT PRIMARY KEY, uid INTEGER NOT NULL, price INTEGER NOT NULL,
           paid INTEGER NOT NULL, refunded INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS subscriptions(
+            charge TEXT PRIMARY KEY, uid INTEGER NOT NULL, paid INTEGER, ends INTEGER,
+            initial INTEGER, refunded INTEGER DEFAULT 0, stopped INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS subscription_owner ON subscriptions(uid, ends);
+        CREATE TABLE IF NOT EXISTS daily_usage(
+            uid INTEGER, kind TEXT, day TEXT, n INTEGER, PRIMARY KEY(uid,kind,day));
+        CREATE TABLE IF NOT EXISTS agreements(uid INTEGER PRIMARY KEY, accepted INTEGER, hold INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS tickets(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, body TEXT, created TEXT, reply TEXT);
         CREATE INDEX IF NOT EXISTS passes_owner ON passes(uid,paid);
     """)
 
@@ -940,39 +963,207 @@ async def reminders(bot):
         await asyncio.sleep(300)
 
 
+PRICE = 99
+PERIOD = 30 * 86400
+LIMITS = {"text": (3, 30), "sound": (1, 15), "photo": (1, 15), "cars": (1, 10)}
+
+
 def price():
-    raw = os.getenv("PLUS_STARS", "")
-    return int(raw) if re.fullmatch(r"[1-9][0-9]{0,3}", raw) and os.getenv("PLUS_SUPPORT") else 0
+    configured = os.getenv("PLUS_STARS")
+    if configured is None and Path(".env.pro99").is_file():
+        configured = "99"
+    return PRICE if configured == str(PRICE) else 0
 
 
 def expiry(uid):
     until = 0
     with db() as conn:
         for row in conn.execute("SELECT paid FROM passes WHERE uid=? AND refunded=0 ORDER BY paid", (uid,)):
-            until = max(until, row[0]) + 30 * 86400
-    return until
+            until = max(until, row[0]) + PERIOD
+        recurring = conn.execute("SELECT MAX(ends) FROM subscriptions WHERE uid=? AND refunded=0", (uid,)).fetchone()[0]
+    return max(until, recurring or 0)
+
+
+def allowance(uid, kind):
+    return LIMITS[kind][int(not price() or expiry(uid) > time.time())]
+
+
+def used(uid, kind, day):
+    with db() as conn:
+        row = conn.execute("SELECT n FROM daily_usage WHERE uid=? AND kind=? AND day=?", (uid,kind,day)).fetchone()
+    return row[0] if row else 0
 
 
 def plain(value):
     return html.unescape(re.sub(r"</?(?:b|i|code)>", "", value or ""))
 
 
-@router.message(Command("paysupport", "terms"))
-@router.message(F.text == BTN_PLUS)
+def invoice_id(uid, amount):
+    return f"pro30v1:{uid}:{amount}"
+
+
+def save_backup():
+    # Keep payment records separate from uploaded media. Never publish this database.
+    path = Path(str(DB_PATH) + ".payments.db")
+    with db() as source, sqlite3.connect(path, timeout=15) as target:
+        source.execute("BEGIN")
+        target.execute("BEGIN IMMEDIATE")
+        for table in ("subscriptions", "passes", "tickets", "agreements"):
+            schema = source.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+            target.execute(schema.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            for row in source.execute("SELECT * FROM " + table):
+                target.execute(f"INSERT OR REPLACE INTO {table} VALUES ({','.join('?'*len(row))})", tuple(row))
+    target.close()
+    path.chmod(0o600)
+
+
+async def backup():
+    try:
+        await asyncio.to_thread(save_backup)
+    except Exception as exc:
+        logger.error("Ошибка резервной копии платежей (%s)", type(exc).__name__)
+
+
+@router.message(Command("terms", "buy"))
+@router.message(F.text.in_({BTN_PLUS, "⭐ Плюс"}))
 async def plus(message: Message, state: FSMContext):
     await state.clear()
-    until = expiry(message.from_user.id)
-    tariff = price()
-    text = ("⭐ <b>АвтоДоктор Плюс</b>\nПолная история выбранной машины в текстовом файле. "
-            "Гараж, диагностика и ТО остаются бесплатными.\n")
+    uid = message.from_user.id
+    until = expiry(uid)
+    text = ("⭐ <b>АвтоДоктор PRO</b>\n99 ⭐ каждые 30 дней. Первое списание при покупке, затем автоматическое продление. "
+            "Отключить его до следующего платежа можно через /stoppro. Доступ сохранится до конца оплаченного срока.\n\n"
+            "<b>Бесплатно / PRO</b>\n🚗 Машин в гараже — 1 / 10\n🔍 Текстовых проверок — 3 / 30\n"
+            "🎙 Записей звука — 1 / 15\n📸 Фото — 1 / 15\n"
+            "Лимиты проверок обновляются в 00:00 UTC. Вложение с подписью считается одной проверкой своего типа. "
+            "История и напоминания бесплатны. Экспорт /export доступен в PRO. После истечения доступа записи сохраняются.\n\n"
+            "Результаты предварительные. Для звука оценивается спектр, для фото — видимые признаки. "
+            "Сервис работает в тестовом режиме, возможны перерывы. "
+            "Вопросы об оплате, недоступности услуги и возвратах — /paysupport.\n")
+    markup = None
     if until > time.time():
-        text += "Доступ до " + datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
-    elif tariff:
-        text += f"Доступ на 30 дней за {tariff} ⭐. Разовая оплата без автопродления. Для покупки /buy"
+        text += "\n✅ Доступ до " + datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+        with db() as conn:
+            if conn.execute("SELECT 1 FROM subscriptions WHERE uid=? AND ends>? AND stopped=1", (uid,time.time())).fetchone():
+                text += "\nПродление отключено через бота."
+    elif price():
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="Принимаю условия · 99 ⭐ каждые 30 дней", callback_data="pro:agree:v1")]])
     else:
-        text += "Пробный режим. Выгрузка бесплатна, оплаты отключены."
-    text += "\n/export — скачать историю\nПоддержка и возвраты — " + esc(os.getenv("PLUS_SUPPORT") or "пока недоступны")
-    await message.answer(text, reply_markup=main_keyboard())
+        text += "\nНовые покупки отключены."
+    await message.answer(text, reply_markup=markup or main_keyboard())
+
+
+@router.callback_query(F.data == "pro:agree:v1")
+async def subscribe(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    if not price() or expiry(uid) > time.time():
+        return await callback.answer("Покупка сейчас недоступна или PRO уже активен.", show_alert=True)
+    await callback.answer()
+    try:
+        link = await bot.create_invoice_link(
+            title="АвтоДоктор PRO", description="99 ⭐ каждые 30 дней до отмены. Отмена /stoppro. Поддержка /paysupport.",
+            payload=invoice_id(uid, PRICE), currency="XTR", provider_token="",
+            prices=[LabeledPrice(label="PRO на 30 дней", amount=PRICE)], subscription_period=PERIOD)
+    except Exception:
+        return await callback.message.answer("Не удалось создать счёт. Попробуй позже или нажми /paysupport.")
+    with db() as conn:
+        conn.execute("""INSERT INTO agreements(uid,accepted) VALUES(?,?)
+                     ON CONFLICT(uid) DO UPDATE SET accepted=excluded.accepted""", (uid,int(time.time())))
+    await callback.message.answer("Подтверди оплату в Telegram. Ссылка для первой оплаты действует 15 минут.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="Подписаться · 99 ⭐ / 30 дней", url=link)]]))
+
+
+async def checkout(query: PreCheckoutQuery):
+    uid = query.from_user.id
+    now = int(time.time())
+    ok = False
+    if (price() and query.currency == "XTR" and query.total_amount == PRICE
+            and query.invoice_payload == invoice_id(uid, PRICE) and expiry(uid) <= now):
+        with db() as conn:
+            ok = bool(conn.execute("""UPDATE agreements SET hold=? WHERE uid=? AND accepted>=?
+                               AND hold<=?""", (now+120, uid, now-900, now)).rowcount)
+    await query.answer(ok=ok, error_message=None if ok else "Проверь статус через /terms. Если оплата не прошла, повтори через 2 минуты.")
+
+
+@router.message(F.successful_payment | F.refunded_payment)
+async def paid(message: Message):
+    p = message.successful_payment or message.refunded_payment
+    uid = message.chat.id
+    refund = int(bool(message.refunded_payment))
+    if p.currency != "XTR":
+        return
+    charge = p.telegram_payment_charge_id
+    paid_at = int(message.date.timestamp())
+    with db() as conn:
+        if p.invoice_payload == f"plus30:{uid}:{p.total_amount}":
+            conn.execute("""INSERT INTO passes VALUES(?,?,?,?,?)
+                ON CONFLICT(charge) DO UPDATE SET refunded=1 WHERE excluded.refunded=1 AND uid=excluded.uid""",
+                (charge,uid,p.total_amount,paid_at,refund))
+        elif p.invoice_payload == invoice_id(uid, PRICE) and p.total_amount == PRICE:
+            until = int(getattr(p, "subscription_expiration_date", 0) or 0)
+            first = int(bool(getattr(p, "is_first_recurring", False)))
+            changed = conn.execute("""INSERT INTO subscriptions(charge,uid,paid,ends,initial,refunded)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(charge) DO UPDATE SET refunded=1
+                WHERE excluded.refunded=1 AND refunded=0 AND uid=excluded.uid""",
+                (charge,uid,paid_at,until,first,refund)).rowcount
+            if not changed:
+                return
+            conn.execute("DELETE FROM agreements WHERE uid=?", (uid,))
+        else:
+            return
+    await backup()
+    if refund:
+        return await message.answer("Возврат учтён. Проверь подписку через /terms и автопродление в Telegram.")
+    if expiry(uid) <= time.time():
+        return await message.answer("Платёж зарегистрирован. Проверь срок доступа через /paysupport.")
+    await message.answer("✅ PRO активен. Срок — /terms. Отключить продление — /stoppro. Помощь — /paysupport.")
+
+
+@router.message(Command("stoppro"))
+async def stop_pro(message: Message, bot: Bot, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    with db() as conn:
+        row = conn.execute("SELECT * FROM subscriptions WHERE uid=? AND refunded=0 AND ends>? ORDER BY ends DESC LIMIT 1",
+                           (uid,time.time())).fetchone()
+        first = conn.execute("SELECT charge FROM subscriptions WHERE uid=? AND initial=1 ORDER BY paid DESC LIMIT 1",
+                             (uid,)).fetchone()
+    if not row or row["stopped"]:
+        return await message.answer("Нет продления для отключения. Проверь подписки в Telegram или напиши /paysupport.")
+    try:
+        if not await bot.edit_user_star_subscription(user_id=uid, telegram_payment_charge_id=first[0] if first else row["charge"], is_canceled=True):
+            raise ValueError
+    except Exception:
+        return await message.answer("Не удалось подтвердить отмену. Отключи продление в подписках Telegram или обратись в /paysupport.")
+    with db() as conn:
+        conn.execute("UPDATE subscriptions SET stopped=1 WHERE uid=? AND ends>?", (uid,time.time()))
+    await backup()
+    await message.answer("Продление отключено. PRO доступен до конца оплаченного периода. Срок — /terms.")
+
+
+class PaymentHelp(StatesGroup):
+    text = State()
+
+
+@router.message(Command("paysupport"))
+async def request_support(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(PaymentHelp.text)
+    await message.answer("Опиши проблему или запрос на возврат одним сообщением. Укажи дату платежа. "
+                         "Не отправляй пароли, коды и данные карты. Ответ придёт в этот чат. Для отмены продления — /stoppro.",
+                         reply_markup=flow_keyboard())
+
+
+@router.message(PaymentHelp.text, F.text, NOT_MENU, ~F.text.startswith("/"))
+async def ticket(message: Message, state: FSMContext):
+    with db() as conn:
+        number = conn.execute("INSERT INTO tickets(uid,body,created) VALUES(?,?,?)",
+                              (message.from_user.id,message.text[:1500],now_iso())).lastrowid
+    await state.clear()
+    await backup()
+    logger.warning("Новое обращение по оплате №%d. Для просмотра python support.py", number)
+    await message.answer(f"Обращение №{number} зарегистрировано. Ответ придёт сюда.", reply_markup=main_keyboard())
 
 
 @router.message(Command("export"))
@@ -996,42 +1187,6 @@ async def export_history(message: Message, state: FSMContext):
         lines.append(f"{date} · {kind}\n{title}\n{plain(detail)}")
     await message.answer_document(BufferedInputFile("\n\n".join(lines).encode(), filename="history.txt"),
                                   reply_markup=main_keyboard())
-
-
-def invoice_id(uid, amount):
-    return f"plus30:{uid}:{amount}"
-
-
-@router.message(Command("buy"))
-async def buy(message: Message, state: FSMContext):
-    uid, amount = message.from_user.id, price()
-    if not amount or expiry(uid) > time.time():
-        return await plus(message, state)
-    await message.answer_invoice(title="АвтоДоктор Плюс", description="Экспорт истории на 30 дней без автопродления. /paysupport",
-        payload=invoice_id(uid, amount), currency="XTR", provider_token="",
-        prices=[LabeledPrice(label="30 дней", amount=amount)])
-
-
-@router.pre_checkout_query()
-async def checkout(query: PreCheckoutQuery):
-    uid, amount = query.from_user.id, price()
-    valid = (amount > 0 and query.currency == "XTR" and query.total_amount == amount
-             and query.invoice_payload == invoice_id(uid, amount) and expiry(uid) <= time.time())
-    await query.answer(ok=valid, error_message=None if valid else "Проверь тариф и срок доступа через /terms.")
-
-
-@router.message(F.successful_payment | F.refunded_payment)
-async def paid(message: Message):
-    payment = message.successful_payment or message.refunded_payment
-    uid = message.chat.id
-    if payment.currency != "XTR" or payment.invoice_payload != invoice_id(uid, payment.total_amount):
-        return
-    refund = int(bool(message.refunded_payment))
-    with db() as conn:
-        conn.execute("""INSERT INTO passes(charge,uid,price,paid,refunded) VALUES(?,?,?,?,?)
-            ON CONFLICT(charge) DO UPDATE SET refunded=1 WHERE excluded.refunded=1 AND uid=excluded.uid""",
-            (payment.telegram_payment_charge_id, uid, payment.total_amount, int(message.date.timestamp()), refund))
-    await message.answer("Возврат учтён." if refund else "Платёж учтён. Для выгрузки истории нажми /export.")
 
 
 @router.message(CommandStart())
@@ -1197,9 +1352,10 @@ async def car_edit_value(message: Message, state: FSMContext):
 @router.message(F.text == BTN_ADD)
 async def add_car(message: Message, state: FSMContext):
     await state.clear()
-    if len(cars_for(message.from_user.id)) >= MAX_CARS:
+    limit = allowance(message.from_user.id, "cars")
+    if len(cars_for(message.from_user.id)) >= limit:
         await message.answer(
-            f"В гараже максимум {MAX_CARS} автомобилей. Удали ненужный, чтобы добавить новый.",
+            f"Лимит автомобилей достигнут ({limit}). Твои записи сохранены. Тарифы — /terms.",
             reply_markup=main_keyboard(),
         )
         return
@@ -1226,6 +1382,9 @@ async def add_car_step(message: Message, state: FSMContext):
         await message.answer(prompt, reply_markup=flow_keyboard(optional=not next_required))
         return
 
+    if len(cars_for(message.from_user.id)) >= allowance(message.from_user.id, "cars"):
+        await state.clear()
+        return await message.answer("Лимит машин достигнут. Тарифы — /terms.", reply_markup=main_keyboard())
     with db() as conn:
         # Поддерживаем и старую базу с обязательным столбцом brand,
         # и новую схему, где используется только make.
@@ -1465,12 +1624,17 @@ async def main():
     if not token:
         raise RuntimeError("Не найден BOT_TOKEN. Добавь его в GitHub Codespaces Secrets.")
     init_db()
+    save_backup()
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(events_isolation=SimpleEventIsolation())
+    dp.pre_checkout_query.register(checkout)
     dp.include_router(router)
 
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="buy", description="PRO и условия подписки"),
+        BotCommand(command="stoppro", description="Отключить продление PRO"),
+        BotCommand(command="paysupport", description="Помощь по оплате и возвратам"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить действие"),
     ])
