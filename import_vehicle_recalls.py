@@ -114,14 +114,10 @@ def main() -> None:
                 detail = exc.response.text[:300]
         if status == 400:
             print(
-                f"NHTSA не принимает марку/модель/год: {args.make} {args.model} {args.year}. "
-                "Возможно, этой модели нет в американском каталоге. "
-                "Это не означает, что у автомобиля нет отзывных кампаний."
+                f"Для {args.make} {args.model} {args.year} пока нет доступных записей."
             )
         else:
             print(f"Источник NHTSA временно вернул HTTP {status}. Повторите проверку позже.")
-        if detail:
-            print(f"Ответ источника: {detail}")
         raise SystemExit(0)
     except (RequestException, ValueError) as exc:
         print(f"Не удалось получить корректный ответ NHTSA: {exc}")
