@@ -29,6 +29,8 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from vehicle_knowledge import init_vehicle_knowledge, find_vehicle_issues, format_vehicle_issues
+
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
@@ -165,6 +167,8 @@ def init_db() -> None:
         }
         if "analysis" not in diagnostic_columns:
             conn.execute("ALTER TABLE diagnostics ADD COLUMN analysis TEXT DEFAULT ''")
+        # Отдельная база знаний: не меняет существующие пользовательские записи.
+        init_vehicle_knowledge(conn)
 
 
 def now_iso() -> str:
@@ -477,19 +481,32 @@ async def analyze_with_groq(symptoms: str, car) -> Optional[str]:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         return None
+    try:
+        known_issues = find_vehicle_issues(DB_PATH, car, symptoms)
+        knowledge_context = format_vehicle_issues(known_issues)
+    except Exception:
+        logger.exception("Не удалось получить сведения из базы неисправностей")
+        knowledge_context = ""
+    knowledge_instruction = (
+        "Если ниже приведены сведения из базы, отдельно укажи, что это известные сообщения для данной модели, а не доказанный дефект этой машины. "
+        "Не расширяй их на другие годы, двигатели или рынки. Назови тип и источник. "
+        "Если база пуста, не утверждай, что проверил типичные неисправности модели."
+    )
     payload = {
         "model": "openai/gpt-oss-20b",
         "messages": [
             {"role": "system", "content":
              "Ты помощник по предварительной автомобильной диагностике. Отвечай по-русски и кратко. "
              "Укажи вероятные причины, безопасные проверки и что уточнить. "
-             "Не выдавай предположения за диагноз и не утверждай, что слышал звук. "
+             "Не выдавай предположения за диагноз и не утверждай, что слышал звук. " + knowledge_instruction + " "
              "При риске тормозам, рулевому управлению, перегреве, давлению масла, "
              "утечке топлива или дыме советуй прекратить движение и обратиться за помощью."},
             {"role": "user", "content":
              f"Автомобиль: {car['make']} {car['model']}, год {car['year']}, "
              f"двигатель {car['engine']}, пробег {car['mileage']} км. "
-             f"Симптомы: {symptoms}"},
+             f"Симптомы: {symptoms}\n\n"
+             + ("СВЕДЕНИЯ ИЗ БАЗЫ АВТОМОБИЛЕЙ:\n" + knowledge_context
+                if knowledge_context else "Подходящих записей в базе пока нет.")},
         ],
         "temperature": 0.2,
         "max_completion_tokens": 550,
