@@ -22,6 +22,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         env = patch.object(m, "DB_PATH", self.root / "test.db")
         env.start()
         self.addCleanup(env.stop)
+        admin = patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":""})
+        admin.start()
+        self.addCleanup(admin.stop)
         m.init_db()
         m.init_db()
         with m.db() as conn:
@@ -30,6 +33,73 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.msg = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1),
                                    date=datetime.now(timezone.utc), answer=AsyncMock(),
                                    answer_document=AsyncMock())
+
+    def test_owner_binding(self):
+        import contextlib
+        with contextlib.chdir(self.root), patch.dict(os.environ):
+            os.environ.pop("ADMIN_TELEGRAM_ID",None)
+            invite = Path(".env.admin-invite")
+            invite.write_text("1 Tester")
+            self.msg.from_user.username = "tester"
+            self.msg.from_user.is_bot = False
+            self.msg.chat.type = "private"
+            self.msg.forward_origin = self.msg.sender_chat = None
+            self.assertFalse(m.bind_owner(self.msg))
+            invite.write_text("4102444800 Tester")
+            self.msg.from_user.username = "unrelated"
+            self.assertFalse(m.bind_owner(self.msg))
+            self.msg.from_user.username = "TESTER"
+            self.assertTrue(m.bind_owner(self.msg))
+            self.assertEqual(m.admin_id(),1)
+            self.assertFalse(invite.exists())
+            self.msg.chat.id = self.msg.from_user.id = 2
+            self.assertFalse(m.bind_owner(self.msg))
+            self.assertEqual(m.admin_id(),1)
+
+    async def test_no_admin_default(self):
+        await m.admin_panel(self.msg, AsyncMock(), AsyncMock())
+        self.msg.answer.assert_awaited_once_with("Доступ закрыт.")
+
+    @patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"12"})
+    async def test_hidden_tickets(self):
+        cb = SimpleNamespace(message=self.msg,from_user=self.msg.from_user,data="adm:view:1",answer=AsyncMock())
+        await m.admin_action(cb,AsyncMock(),AsyncMock())
+        self.msg.answer.assert_not_awaited()
+        cb.answer.assert_awaited_once_with("Доступ закрыт.",show_alert=True)
+
+    @patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"12"})
+    async def test_inbox(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        bot = AsyncMock()
+        self.msg.bot = bot
+        self.msg.text = "Пример <test>"
+        state = m.FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=10,chat_id=12,user_id=12))
+        await m.ticket(self.msg,state)
+        await m.alert_admin(bot)
+        self.assertEqual(bot.send_message.await_count,1)
+        self.assertEqual(bot.send_message.await_args.args[0],12)
+        self.msg.from_user.id = self.msg.chat.id = 12
+        cb = SimpleNamespace(message=self.msg,from_user=self.msg.from_user,data="adm:reply:1",answer=AsyncMock())
+        await m.admin_action(cb,state,bot)
+        self.msg.text = "Ответ <test>"
+        await m.reply_draft(self.msg,state)
+        cb.data="adm:send:"+(await state.get_data())["nonce"]
+        bot.send_message.side_effect=RuntimeError()
+        await m.admin_action(cb,state,bot)
+        self.assertIsNone(m.get_ticket(1)["reply"])
+        bot.send_message.side_effect=None
+        await m.admin_action(cb,state,bot)
+        await m.admin_action(cb,state,bot)
+        self.assertEqual(bot.send_message.await_count,3)
+        self.assertEqual(bot.send_message.await_args.args[0],1)
+        self.assertEqual(m.get_ticket(1)["reply"],self.msg.text)
+
+    async def test_dashboard(self):
+        bot = AsyncMock()
+        bot.get_my_star_balance.return_value = SimpleNamespace(amount=77,nanostar_amount=None)
+        await m.dashboard(self.msg,bot)
+        self.assertIn("77 ⭐", self.msg.answer.await_args.args[0])
 
     def test_owner(self):
         self.assertEqual(m.selected_car(1)["id"], 1)
