@@ -780,11 +780,21 @@ async def car_edit_value(message: Message, state: FSMContext):
         await message.answer(value)
         return
     with db() as conn:
-        # имя поля берётся только из белого списка CAR_FIELDS
-        conn.execute(
-            f"UPDATE cars SET {field}=? WHERE id=? AND user_id=?",
-            (value, car_id, message.from_user.id),
-        )
+        # Имя поля берётся только из белого списка CAR_FIELDS.
+        # В старой базе синхронизируем brand с make.
+        car_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(cars)")
+        }
+        if field == "make" and "brand" in car_columns:
+            conn.execute(
+                "UPDATE cars SET make=?, brand=? WHERE id=? AND user_id=?",
+                (value, value, car_id, message.from_user.id),
+            )
+        else:
+            conn.execute(
+                f"UPDATE cars SET {field}=? WHERE id=? AND user_id=?",
+                (value, car_id, message.from_user.id),
+            )
     await state.clear()
     car = get_car(message.from_user.id, car_id)
     await message.answer("✅ Сохранено.", reply_markup=main_keyboard())
@@ -827,21 +837,29 @@ async def add_car_step(message: Message, state: FSMContext):
         return
 
     with db() as conn:
+        # Поддерживаем и старую базу с обязательным столбцом brand,
+        # и новую схему, где используется только make.
+        car_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(cars)")
+        }
+        columns = ["user_id", "name", "make", "model", "year", "engine", "mileage", "created_at"]
+        params = [
+            message.from_user.id,
+            values.get("name", "Автомобиль"),
+            values.get("make", ""),
+            values.get("model", ""),
+            values.get("year", ""),
+            values.get("engine", ""),
+            values.get("mileage", ""),
+            now_iso(),
+        ]
+        if "brand" in car_columns:
+            columns.insert(2, "brand")
+            params.insert(2, values.get("make", ""))
+        placeholders = ", ".join("?" for _ in columns)
         cur = conn.execute(
-            """INSERT INTO cars
-               (user_id, name, brand, make, model, year, engine, mileage, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                message.from_user.id,
-                values.get("name", "Автомобиль"),
-                values.get("make", ""),
-                values.get("make", ""),
-                values.get("model", ""),
-                values.get("year", ""),
-                values.get("engine", ""),
-                values.get("mileage", ""),
-                now_iso(),
-            ),
+            f"INSERT INTO cars ({', '.join(columns)}) VALUES ({placeholders})",
+            params,
         )
         _save_selected(conn, message.from_user.id, cur.lastrowid)
     await state.clear()
