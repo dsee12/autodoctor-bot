@@ -490,8 +490,10 @@ def analyze_symptoms(text: str) -> str:
             parts.append(f"• <b>{area}</b>: {causes}\n  Что делать: {advice}")
     elif not parts:
         parts.append(
-            "По описанию не удалось выделить типичную причину. Чем подробнее описание "
-            "(когда появляется, откуда, как меняется), тем проще мастеру найти проблему."
+            "Пока недостаточно данных, чтобы предположить причину неисправности. "
+            "Опиши конкретный симптом: что именно происходит, когда появляется и "
+            "как меняется при движении или прогреве. Возможные причины будут показаны "
+            "только если описание совпадёт с известными признаками."
         )
 
     parts.append(
@@ -641,7 +643,7 @@ async def show_history(message: Message, user_id: int) -> None:
         for d in diag:
             name = " ".join(x for x in [d["make"], d["model"]] if x) or d["name"]
             text += f"• {esc(name)} — {esc(d['created_at'][:16].replace('T', ' '))}\n"
-            text += f"  {esc(d['symptoms'][:180]) or 'Без описания'}\n"
+            text += f"  <b>Описание симптомов:</b> {esc(d['symptoms'][:180]) or 'Без описания'}\n"
             if d["media_type"]:
                 text += f"  Вложение: {esc(d['media_type'])}\n"
             if d["analysis"]:
