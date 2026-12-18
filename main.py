@@ -157,6 +157,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_diag_car ON diagnostics(user_id, car_id);
             """
         )
+        # Безопасное обновление старой базы: добавляем поле результата анализа,
+        # не затрагивая уже сохранённые обращения.
+        diagnostic_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(diagnostics)")
+        }
+        if "analysis" not in diagnostic_columns:
+            conn.execute("ALTER TABLE diagnostics ADD COLUMN analysis TEXT DEFAULT ''")
 
 
 def now_iso() -> str:
@@ -548,16 +555,18 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             return
 
     symptoms = data.get("symptoms", "")
+    analysis = analyze_symptoms(symptoms)
     with db() as conn:
         conn.execute(
-            """INSERT INTO diagnostics(user_id,car_id,symptoms,media_path,media_type,status,created_at)
-               VALUES(?,?,?,?,?,?,?)""",
+            """INSERT INTO diagnostics(
+                   user_id,car_id,symptoms,media_path,media_type,status,created_at,analysis
+               ) VALUES(?,?,?,?,?,?,?,?)""",
             (message.from_user.id, car["id"], symptoms, saved_path, media_type,
-             "Сохранено", now_iso()),
+             "Сохранено", now_iso(), analysis),
         )
     await state.clear()
-    await message.answer("✅ Обращение сохранено.", reply_markup=main_keyboard())
-    await send_long(message, analyze_symptoms(symptoms))
+    await message.answer("✅ Обращение сохранено. Результат анализа добавлен в историю.", reply_markup=main_keyboard())
+    await send_long(message, analysis)
 
 
 # ──────────────────────────── Экраны ────────────────────────────
@@ -635,6 +644,8 @@ async def show_history(message: Message, user_id: int) -> None:
             text += f"  {esc(d['symptoms'][:180]) or 'Без описания'}\n"
             if d["media_type"]:
                 text += f"  Вложение: {esc(d['media_type'])}\n"
+            if d["analysis"]:
+                text += f"  <b>Результат анализа:</b>\n{d['analysis'][:500]}\n"
             text += f"  Статус: {esc(d['status'])}\n"
     if service:
         text += "\n<b>Обслуживание:</b>\n"
