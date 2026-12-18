@@ -68,15 +68,53 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await m.paid(self.msg)
         self.assertEqual(m.expiry(1), 0)
 
+    @patch.dict(os.environ, {"PLUS_STARS":"99"})
     async def test_checkout(self):
-        with patch.dict(os.environ, {"PLUS_STARS":"50","PLUS_SUPPORT":"test"}):
-            q = SimpleNamespace(from_user=self.msg.from_user, currency="XTR", total_amount=50,
-                                invoice_payload="plus30:2:50", answer=AsyncMock())
+        q = SimpleNamespace(from_user=self.msg.from_user, currency="XTR", total_amount=99,
+                            invoice_payload=m.invoice_id(1,99), answer=AsyncMock())
+        await m.checkout(q)
+        self.assertFalse(q.answer.await_args.kwargs["ok"])
+        cb = SimpleNamespace(from_user=self.msg.from_user, answer=AsyncMock(), message=self.msg)
+        bot = AsyncMock()
+        bot.create_invoice_link.return_value = "https://t.me/example"
+        await m.subscribe(cb, bot)
+        call = bot.create_invoice_link.await_args.kwargs
+        self.assertEqual(call["subscription_period"],2592000)
+        self.assertEqual(call["prices"][0].amount,99)
+        for payload, ok in [(m.invoice_id(2,99),False),(m.invoice_id(1,99),True),(m.invoice_id(1,99),False)]:
+            q.invoice_payload = payload
             await m.checkout(q)
-            self.assertFalse(q.answer.await_args.kwargs["ok"])
-            q.invoice_payload = "plus30:1:50"
-            await m.checkout(q)
-            self.assertTrue(q.answer.await_args.kwargs["ok"])
+            self.assertEqual(q.answer.await_args.kwargs["ok"],ok)
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99"})
+    async def test_recurring(self):
+        self.assertEqual([m.allowance(1,k) for k in m.LIMITS],[3,1,1,1])
+        until = int(self.msg.date.timestamp())+m.PERIOD
+        p = SimpleNamespace(currency="XTR",total_amount=99,invoice_payload=m.invoice_id(1,99),
+            telegram_payment_charge_id="first",subscription_expiration_date=until,is_first_recurring=True)
+        self.msg.successful_payment, self.msg.refunded_payment = p, None
+        await m.paid(self.msg)
+        await m.paid(self.msg)
+        self.assertEqual(m.expiry(1),until)
+        self.assertEqual([m.allowance(1,k) for k in m.LIMITS],[30,15,15,10])
+        self.assertEqual(m.expiry(2),0)
+        p.telegram_payment_charge_id="second"
+        p.is_first_recurring=False
+        p.subscription_expiration_date += m.PERIOD
+        await m.paid(self.msg)
+        bot = AsyncMock()
+        await m.stop_pro(self.msg, bot, AsyncMock())
+        bot.edit_user_star_subscription.assert_awaited_once_with(user_id=1,telegram_payment_charge_id="first",is_canceled=True)
+        self.assertEqual(m.expiry(1),until+m.PERIOD)
+        self.msg.successful_payment, self.msg.refunded_payment = None,p
+        await m.paid(self.msg)
+        self.assertEqual(m.expiry(1),until)
+
+    async def test_support(self):
+        self.msg.text = "Помощь"
+        await m.ticket(self.msg, AsyncMock())
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT uid FROM tickets").fetchone()[0],1)
 
     async def test_export(self):
         with m.db() as conn:
@@ -91,6 +129,22 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             w.setparams((1,2,16000,0,"NONE",""))
             w.writeframes((15000*np.sin(np.arange(48000)*2*np.pi*1200/16000)).astype("<i2").tobytes())
         self.assertIn("1200 Гц", media.sound(p))
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99", "GROQ_API_KEY":""})
+    async def test_daily_quota(self):
+        state = AsyncMock()
+        state.get_data.return_value = {"car_id":1,"symptoms":"шум на ходу"}
+        self.msg.caption = None
+        with patch.object(m, "extract_media", return_value=None):
+            for _ in range(4):
+                await m.save_diagnosis(self.msg, state, AsyncMock())
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0],3)
+        self.assertIn("лимит", self.msg.answer.await_args.args[0])
+        day = datetime.now(timezone.utc).date().isoformat()
+        self.assertEqual(m.used(1,"text",day),3)
+        self.assertEqual(m.used(1,"photo",day),0)
+        self.assertEqual(m.used(2,"text",day),0)
 
     def test_quality(self):
         self.assertIn("тихо", media.measure(np.zeros(48000)))
@@ -108,7 +162,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🚨", m.analyze_symptoms("Педаль тормоза провалилась"))
 
     def test_menu(self):
-        self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS)
+        self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS - {m.BTN_CANCEL, "⭐ Плюс"})
 
 
 if __name__ == "__main__":
