@@ -10,6 +10,7 @@ import sqlite3
 from urllib.parse import urlencode
 
 import requests
+from requests.exceptions import HTTPError, RequestException
 
 API_URL = "https://api.nhtsa.gov/recalls/recallsByVehicle"
 TIMEOUT = (5, 30)
@@ -100,7 +101,32 @@ def main() -> None:
     if not 1900 <= args.year <= 2100:
         parser.error("Год должен быть в диапазоне 1900–2100")
 
-    added, skipped = import_recalls(args.db, args.make, args.model, args.year, args.apply)
+    try:
+        added, skipped = import_recalls(args.db, args.make, args.model, args.year, args.apply)
+    except HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "неизвестен"
+        detail = ""
+        if exc.response is not None:
+            try:
+                payload = exc.response.json()
+                detail = str(payload.get("message") or payload.get("Message") or "")
+            except ValueError:
+                detail = exc.response.text[:300]
+        if status == 400:
+            print(
+                f"NHTSA не принимает марку/модель/год: {args.make} {args.model} {args.year}. "
+                "Возможно, этой модели нет в американском каталоге. "
+                "Это не означает, что у автомобиля нет отзывных кампаний."
+            )
+        else:
+            print(f"Источник NHTSA временно вернул HTTP {status}. Повторите проверку позже.")
+        if detail:
+            print(f"Ответ источника: {detail}")
+        raise SystemExit(0)
+    except (RequestException, ValueError) as exc:
+        print(f"Не удалось получить корректный ответ NHTSA: {exc}")
+        raise SystemExit(1)
+
     mode = "записано" if args.apply else "найдено для предварительного просмотра"
     print(f"NHTSA: {mode}: {added}; пропущено/дубликатов: {skipped}")
     if not args.apply:
