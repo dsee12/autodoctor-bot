@@ -58,7 +58,7 @@ def find_vehicle_issues(
         return []
 
     year_text = str(car["year"] or "").strip()
-    year_match = re.search(r"\\d{4}", year_text)
+    year_match = re.search(r"\d{4}", year_text)
     year = int(year_match.group()) if year_match else None
     engine = _norm(car["engine"])
     symptom_words = {
