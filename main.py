@@ -827,23 +827,22 @@ async def add_car_step(message: Message, state: FSMContext):
         return
 
     with db() as conn:
-      cur = conn.execute(
-    """INSERT INTO cars
-    (user_id, name, make, brand, model, year, engine, mileage, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-    (
-        message.from_user.id,
-        values.get("name", "Автомобиль"),
-        values.get("make", ""),
-        values.get("make", ""),
-        values.get("model", ""),
-        values.get("year", ""),
-        values.get("engine", ""),
-        values.get("mileage", ""),
-        now_iso(),
-    ),
-)
-      _save_selected(conn, message.from_user.id, cur.lastrowid)
+        cur = conn.execute(
+            """INSERT INTO cars
+               (user_id, name, make, model, year, engine, mileage, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                message.from_user.id,
+                values.get("name", "Автомобиль"),
+                values.get("make", ""),
+                values.get("model", ""),
+                values.get("year", ""),
+                values.get("engine", ""),
+                values.get("mileage", ""),
+                now_iso(),
+            ),
+        )
+        _save_selected(conn, message.from_user.id, cur.lastrowid)
     await state.clear()
     await message.answer("✅ Автомобиль добавлен в гараж!", reply_markup=main_keyboard())
     await send_garage(message)
