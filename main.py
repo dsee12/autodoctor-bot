@@ -829,11 +829,12 @@ async def add_car_step(message: Message, state: FSMContext):
     with db() as conn:
         cur = conn.execute(
             """INSERT INTO cars
-               (user_id, name, make, model, year, engine, mileage, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (user_id, name, brand, make, model, year, engine, mileage, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 message.from_user.id,
                 values.get("name", "Автомобиль"),
+                values.get("make", ""),
                 values.get("make", ""),
                 values.get("model", ""),
                 values.get("year", ""),
