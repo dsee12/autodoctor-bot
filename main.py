@@ -509,7 +509,7 @@ async def analyze_with_groq(symptoms: str, car) -> Optional[str]:
         answer = data["choices"][0]["message"]["content"].strip()
         if not answer:
             return None
-        return ("🧠 <b>Предварительный AI-анализ (Groq)</b>\n"
+        return ("🔎 <b>Предварительный анализ</b>\n"
                 f"{esc(answer)}\n\n"
                 "⚠️ Это справочная оценка по описанию, не окончательный диагноз. "
                 "При опасных симптомах прекрати движение и обратись в сервис.")
