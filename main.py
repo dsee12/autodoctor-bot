@@ -631,36 +631,53 @@ async def show_history(message: Message, user_id: int) -> None:
                JOIN cars c ON c.id=s.car_id
                WHERE s.user_id=? ORDER BY s.id DESC LIMIT 10""", (user_id,)
         ).fetchall()
+
     if not diag and not service:
         await message.answer(
             "История пока пустая. Добавь запись обслуживания или обращение в диагностику.",
             reply_markup=main_keyboard(),
         )
         return
-    text = "📚 <b>Последняя история</b>\n\n"
-    if diag:
-        text += "<b>Диагностика:</b>\n"
-        for d in diag:
-            name = " ".join(x for x in [d["make"], d["model"]] if x) or d["name"]
-            text += f"• {esc(name)} — {esc(d['created_at'][:16].replace('T', ' '))}\n"
-            text += f"  <b>Описание симптомов:</b> {esc(d['symptoms'][:180]) or 'Без описания'}\n"
-            if d["media_type"]:
-                text += f"  Вложение: {esc(d['media_type'])}\n"
-            if d["analysis"]:
-                text += f"  <b>Результат анализа:</b>\n{d['analysis'][:500]}\n"
-            text += f"  Статус: {esc(d['status'])}\n"
-    if service:
-        text += "\n<b>Обслуживание:</b>\n"
-        for s in service:
-            name = " ".join(x for x in [s["make"], s["model"]] if x) or s["name"]
-            text += f"• {esc(name)} — {esc(s['date'])}\n"
-            text += f"  {esc(s['title'])}\n"
-            if s["mileage"]:
-                text += f"  Пробег: {fmt_km(s['mileage'])}\n"
-            if s["details"]:
-                text += f"  {esc(s['details'][:180])}\n"
-    await send_long(message, text, reply_markup=main_keyboard())
 
+    separator = "━━━━━━━━━━━━━━━━━━"
+    text = "📚 <b>ИСТОРИЯ АВТОМОБИЛЕЙ</b>\n"
+    text += "Последние записи по диагностике и обслуживанию.\n\n"
+
+    if diag:
+        text += "🔍 <b>ДИАГНОСТИКА</b>\n"
+        text += "<i>Обращения по неисправностям</i>\n\n"
+        for index, d in enumerate(diag, 1):
+            name = " ".join(x for x in [d["make"], d["model"]] if x) or d["name"]
+            date = (d["created_at"] or "")[:16].replace("T", " ")
+            symptoms = (d["symptoms"] or "").strip()
+            text += f"{separator}\n"
+            text += f"🔧 <b>Обращение №{index}</b>\n"
+            text += f"🚗 <b>Автомобиль:</b> {esc(name)}\n"
+            text += f"🗓 <b>Дата:</b> {esc(date or 'Не указана')}\n"
+            text += f"📝 <b>Что беспокоит:</b>\n{esc(symptoms[:300]) if symptoms else 'Описание не указано'}\n"
+            if d["media_type"]:
+                text += f"📎 <b>Вложение:</b> {esc(d['media_type'])}\n"
+            if d["analysis"]:
+                text += f"\n🧠 <b>Результат подсказки:</b>\n{d['analysis'][:700]}\n"
+            text += f"\n📌 <b>Статус:</b> {esc(d['status'])}\n\n"
+
+    if service:
+        text += f"\n{separator}\n"
+        text += "🛠 <b>ОБСЛУЖИВАНИЕ</b>\n"
+        text += "<i>Выполненные работы и замены</i>\n"
+        for index, s in enumerate(service, 1):
+            name = " ".join(x for x in [s["make"], s["model"]] if x) or s["name"]
+            text += f"\n{separator}\n"
+            text += f"🧰 <b>Запись №{index}</b>\n"
+            text += f"🚗 <b>Автомобиль:</b> {esc(name)}\n"
+            text += f"🗓 <b>Дата:</b> {esc(s['date'])}\n"
+            text += f"🔩 <b>Работа:</b> {esc(s['title'])}\n"
+            if s["mileage"]:
+                text += f"🛣 <b>Пробег:</b> {fmt_km(s['mileage'])}\n"
+            if s["details"]:
+                text += f"📋 <b>Примечание:</b> {esc(s['details'][:300])}\n"
+
+    await send_long(message, text, reply_markup=main_keyboard())
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
 
