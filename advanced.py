@@ -168,15 +168,18 @@ def cost_history(conn, uid, car_id):
     for delta in reversed(range(6)):
         y,m=divmod(now.year*12+now.month-1-delta,12)
         months.append(f"{y:04d}-{m+1:02d}")
+    last_year,last_month=divmod(now.year*12+now.month,12)
+    first=months[0]+"-01"
+    end=f"{last_year:04d}-{last_month+1:02d}-01"
     records = conn.execute("""
         SELECT month,currency,part,SUM(amount) FROM (
           SELECT substr(date,1,7) month,currency,'service' part,cost_minor amount
-          FROM service_records WHERE user_id=? AND car_id=? AND cost_minor IS NOT NULL
+          FROM service_records WHERE user_id=? AND car_id=? AND date>=? AND date<? AND cost_minor IS NOT NULL
           UNION ALL
-          SELECT substr(created,1,7),currency,'fuel',cost_minor FROM fuel_records WHERE uid=? AND car_id=?
+          SELECT substr(created,1,7),currency,'fuel',cost_minor FROM fuel_records WHERE uid=? AND car_id=? AND created>=? AND created<?
         ) WHERE month>=? AND month<=? AND currency IN ('RUB','EUR','USD')
         GROUP BY month,currency,part
-        """,(uid,car_id,uid,car_id,months[0],months[-1])).fetchall()
+        """,(uid,car_id,first,end,uid,car_id,first,end,months[0],months[-1])).fetchall()
     costs={}
     for month,currency,part,total in records:
         costs.setdefault(currency,{})[(month,part)]=max(0,total)
@@ -184,16 +187,19 @@ def cost_history(conn, uid, car_id):
 
 
 def fuel_cycles(conn,uid,cid):
-    rows = conn.execute("SELECT km,ml,full FROM fuel_records WHERE uid=? AND car_id=? ORDER BY id",(uid,cid))
-    cycles=[]; start=None; ml=0
+    # Walk backwards: the six most recent complete cycles do not require
+    # reading or materializing the entire fuel history.
+    rows = conn.execute("SELECT km,ml,full FROM fuel_records WHERE uid=? AND car_id=? ORDER BY id DESC",(uid,cid))
+    cycles=[]; end=None; ml=0
     for km,amount,full in rows:
-        if start is not None:
-            ml+=amount
         if full:
-            if start is not None and km>start:
-                cycles.append((km,float(Decimal(ml)/Decimal(10*(km-start)))))
-            start=km; ml=0
-    return cycles[-6:]
+            if end is not None and end>km:
+                cycles.append((end,float(Decimal(ml)/Decimal(10*(end-km)))))
+                if len(cycles)==6: break
+            end=km; ml=amount
+        elif end is not None:
+            ml+=amount
+    return list(reversed(cycles))
 
 
 def mileage_history(conn,uid,cid):
