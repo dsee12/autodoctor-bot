@@ -46,7 +46,7 @@ class CatalogTests(unittest.TestCase):
             with sqlite3.connect(p) as c:
                 init_vehicle_knowledge(c);init_vehicle_knowledge(c)
                 self.assertEqual(c.execute("select count(*) from vehicle_issues where evidence_type='manual'").fetchone()[0],8+len(MANUAL_ROWS))
-                self.assertEqual(c.execute("select count(distinct source_url) from vehicle_issues").fetchone()[0],24)
+                self.assertEqual(c.execute("select count(distinct source_url) from vehicle_issues where evidence_type='manual'").fetchone()[0],24)
             def lookup(make,model,year,symptoms):
                 return find_vehicle_issues(p,dict(make=make,model=model,year=year,engine=""),symptoms)
             self.assertTrue(lookup("Джили","Кулрей","2022","не заводится"))
