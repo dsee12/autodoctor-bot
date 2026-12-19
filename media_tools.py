@@ -1,6 +1,7 @@
 """Bounded local audio measurements and metadata-free photo previews."""
 import base64
 import io
+import os
 import subprocess
 import numpy as np
 from PIL import Image, ImageOps
@@ -11,7 +12,8 @@ SECONDS = 20
 
 def preview(path):
     with Image.open(path, formats=("JPEG", "PNG", "WEBP")) as img:
-        if img.width * img.height > 16_000_000 or min(img.size) < 80:
+        max_pixels = 8_000_000 if os.getenv("AUTODOCTOR_MAX_IMAGE_PIXELS") == "8000000" else 16_000_000
+        if img.width * img.height > max_pixels or min(img.size) < 80:
             raise ValueError("image size")
         img.thumbnail((1280, 1280))
         out = io.BytesIO()
