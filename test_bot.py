@@ -667,6 +667,146 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PRIVATE_SERVICE",result)
         self.assertIn("не подтверждение поломки",result)
 
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_bonus_checks_consumed_only_after_normal_quota(self):
+        day=datetime.now(timezone.utc).date().isoformat()
+        with m.db() as conn:
+            m.extras.account(conn,1)
+            conn.execute("UPDATE referral_accounts SET balance=2 WHERE uid=1")
+            conn.execute("INSERT INTO daily_usage VALUES(1,'text',?,2)",(day,))
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"symptoms":"шум на ходу"}
+        self.msg.caption=None
+        with patch.object(m,"extract_media",return_value=None):
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+            self.assertEqual(m.bonus_balance(1),2)
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+            self.assertEqual(m.bonus_balance(1),1)
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+            self.assertEqual(m.bonus_balance(1),0)
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+        self.assertEqual(m.used(1,"text",day),5)
+        self.assertEqual(m.used(1,"sound",day),0)
+        self.assertEqual(m.used(1,"photo",day),0)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0],3)
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_referral_earned_after_successful_diagnosis(self):
+        with m.db() as conn:
+            code=m.extras.account(conn,2)["code"]
+            conn.execute("DELETE FROM visitors WHERE uid=1")
+            self.assertTrue(m.extras.register_visitor(conn,1,"/start ref_"+code))
+        self.assertEqual(m.bonus_balance(2),0)
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"symptoms":"Скрип тормозов"}
+        self.msg.caption=None
+        with patch.object(m,"extract_media",return_value=None):
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+        self.assertEqual(m.bonus_balance(2),m.extras.REWARD)
+        self.assertEqual(m.bonus_balance(1),0)
+
+    async def test_fuel_estimate_and_passport(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        state=m.FSMContext(storage=MemoryStorage(),key=StorageKey(bot_id=10,chat_id=1,user_id=1))
+        await m.fuel_start(self.msg,state,1,1)
+        self.msg.text="1100 30 1800 RUB полный"
+        await m.fuel_save(self.msg,state)
+        self.assertIn("1800",self.msg.answer.await_args.args[0].replace(" ",""))
+        await m.fuel_start(self.msg,state,1,1)
+        self.msg.text="1400 30 1900 RUB полный"
+        await m.fuel_save(self.msg,state)
+        self.assertIn("10,0 л/100",self.msg.answer.await_args.args[0])
+        await m.show_passport(self.msg,1)
+        self.assertIn("Заправок: 2",self.msg.answer.await_args.args[0])
+        self.assertIn("3 700 ₽",self.msg.answer.await_args.args[0])
+        await m.estimate_start(self.msg,state)
+        self.msg.text="RUB 10000-14000 5000-7000"
+        await m.estimate_save(self.msg,state)
+        self.assertIn("15 000 ₽ — 21 000 ₽",self.msg.answer.await_args.args[0])
+        self.assertIsNone(await state.get_state())
+
+    async def test_private_workshop_report(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO cars(id,user_id,name,created_at) VALUES(2,1,'SECOND_CAR','2026-01-01')")
+            conn.execute("INSERT INTO cars(id,user_id,name,created_at) VALUES(3,2,'OTHER_USER','2026-01-01')")
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,analysis,created_at,media_path) VALUES(1,1,'MY_SYMPTOM','<b>Result</b>','2026-01-01','PRIVATE_FILE_PATH')")
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(1,2,'SECOND_CAR_SYMPTOM','2026-01-01')")
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(2,3,'OTHER_USER_SYMPTOM','2026-01-01')")
+            m.extras.set_feedback(conn,1,1,"fixed","MY_CONFIRMED_REPAIR")
+        await m.workshop_report(self.msg,1)
+        document=self.msg.answer_document.await_args.args[0]
+        report=document.data.decode("utf-8")
+        self.assertIn("MY_SYMPTOM",report)
+        self.assertIn("MY_CONFIRMED_REPAIR",report)
+        self.assertNotIn("SECOND_CAR_SYMPTOM",report)
+        self.assertNotIn("OTHER_USER",report)
+        self.assertNotIn("PRIVATE_FILE_PATH",report)
+        self.assertNotIn("<b>",report)
+
+    async def test_feedback_history_and_private_callback(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(1,1,'Скрип тормозов','2026-01-01')")
+            self.assertTrue(m.extras.set_feedback(conn,1,1,"fixed","Заменили колодки <private>"))
+        rows,service=m.diagnostic_history(1,1,"Скрип при торможении")
+        note=m.diagnostic_history_note(rows,service)
+        self.assertIn("Устранено",note)
+        self.assertIn("&lt;private&gt;",note)
+        self.msg.chat.id=self.msg.from_user.id=2
+        cb=SimpleNamespace(message=self.msg,from_user=self.msg.from_user,data="x:fbset:1:unfixed",answer=AsyncMock())
+        await m.extra_callback(cb,AsyncMock(),AsyncMock())
+        with m.db() as conn:
+            self.assertEqual(m.extras.feedback(conn,1,1)["outcome"],"fixed")
+        self.assertIn("не найдено",self.msg.answer.await_args.args[0])
+
+    @patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"12","SUPPORT_AGENT_IDS":"21"})
+    async def test_broadcast_owner_only_and_confirmation(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        m.init_db()
+        bot=AsyncMock()
+        self.msg.chat.id=self.msg.from_user.id=21
+        cb=SimpleNamespace(message=self.msg,from_user=self.msg.from_user,data="x:bcast:new",answer=AsyncMock())
+        await m.extra_callback(cb,AsyncMock(),bot)
+        cb.answer.assert_awaited_once_with("Доступ закрыт.",show_alert=True)
+        cb.data="adm:broadcast"
+        await m.admin_action(cb,AsyncMock(),bot)
+        self.assertEqual(self.msg.answer.await_args.args[0],"Доступ закрыт.")
+        self.msg.chat.id=self.msg.from_user.id=12
+        with m.db() as conn:
+            m.extras.opt_news(conn,1,True)
+            m.extras.opt_news(conn,2,False)
+        state=m.FSMContext(storage=MemoryStorage(),key=StorageKey(bot_id=10,chat_id=12,user_id=12))
+        cb.data="x:bcast:new"
+        await m.extra_callback(cb,state,bot)
+        self.msg.text="Новости <test>"
+        await m.broadcast_draft(self.msg,state)
+        bot.send_message.assert_not_awaited()
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM broadcasts").fetchone()[0],0)
+        nonce=(await state.get_data())["nonce"]
+        cb.data="x:bcast:send:"+nonce
+        await m.extra_callback(cb,state,bot)
+        await m.extra_callback(cb,state,bot)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM broadcasts").fetchone()[0],1)
+        await m.broadcast_step(bot)
+        await m.broadcast_step(bot)
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.args[0],1)
+        self.assertIn("Новости <test>",bot.send_message.await_args.args[1])
+        self.assertIsNone(bot.send_message.await_args.kwargs["parse_mode"])
+
+    async def test_road_help_and_referral_link(self):
+        await m.road_help(self.msg,"road:tow")
+        self.assertIn("не вызывает эвакуатор самостоятельно",self.msg.answer.await_args.args[0])
+        bot=AsyncMock()
+        bot.get_me.return_value=SimpleNamespace(username="DemoBot")
+        await m.show_referral(self.msg,1,bot)
+        self.assertIn("https://t.me/DemoBot?start=ref_",self.msg.answer.await_args.args[0])
+
     def test_sound_frequency_ranges(self):
         x=np.sin(np.arange(48000)*2*np.pi*1200/16000)*.3
         result=media.measure(x)
