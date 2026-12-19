@@ -19,11 +19,11 @@ from datetime import timezone
 from aiogram.types import BufferedInputFile, LabeledPrice, PreCheckoutQuery
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
-MEDIA_SLOTS = asyncio.Semaphore(2)
 import aiohttp
 import html
 import logging
 import os
+MEDIA_SLOTS = asyncio.Semaphore(1 if os.getenv("AUTODOCTOR_MEDIA_SLOTS") == "1" else 2)
 import re
 import sqlite3
 from contextlib import contextmanager
