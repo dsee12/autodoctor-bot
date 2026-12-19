@@ -20,6 +20,9 @@ from aiogram.types import BufferedInputFile, LabeledPrice, PreCheckoutQuery
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
 import extras
 import advanced
+import acoustics
+import miniapp
+MINIAPP_READY = False
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
 import aiohttp
@@ -44,6 +47,7 @@ from vehicle_knowledge import init_vehicle_knowledge, find_vehicle_issues, forma
 
 from aiogram.types import (
     BotCommand,
+    WebAppInfo,
     CallbackQuery,
     ErrorEvent,
     InlineKeyboardButton,
@@ -94,7 +98,8 @@ BTN_PHOTO = "📸 Фото"
 BTN_MORE = "🚘 Инструменты"
 BTN_ROAD = "🚨 Помощь в дороге"
 MENU_BUTTONS = {BTN_CANCEL, "⭐ Плюс", BTN_PLAN, BTN_PLUS, BTN_SOUND, BTN_PHOTO, BTN_GARAGE, BTN_ADD, BTN_SERVICE, BTN_DIAG, BTN_HISTORY, BTN_HELP}
-MENU_BUTTONS.update({BTN_MORE, BTN_ROAD})
+BTN_APP = "📱 Цифровой гараж"
+MENU_BUTTONS.update({BTN_MORE, BTN_ROAD,BTN_APP})
 NOT_MENU = ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")  # кнопки меню прерывают любой сценарий
 
 CAR_FIELDS = {
@@ -196,6 +201,8 @@ def init_db() -> None:
         init_features(conn)
         extras.init(conn)
         advanced.init(conn)
+        acoustics.init(conn)
+        miniapp.init(conn)
 
 
 def now_iso() -> str:
@@ -462,7 +469,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_SERVICE), KeyboardButton(text=BTN_PLAN)],
             [KeyboardButton(text=BTN_HISTORY), KeyboardButton(text=BTN_PLUS), KeyboardButton(text=BTN_HELP)],
             [KeyboardButton(text=BTN_MORE), KeyboardButton(text=BTN_ROAD)],
-        ],
+        ] + ([[KeyboardButton(text=BTN_APP)]] if MINIAPP_READY else []),
         resize_keyboard=True,
     )
 
@@ -1041,6 +1048,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
     path = None
     committed = False
     media_type, image, measurement, note = "", None, "", ""
+    sound_features = None
     try:
         if media:
             file_id, media_type, suffix, size = media
@@ -1081,6 +1089,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
                 if not measurement.startswith("Измерено"):
                     return await message.answer("🎙 " + measurement + " Лимит не списан. Пришли новую запись.")
                 note = "🎙 " + measurement
+                sound_features=acoustics.safe_features(getattr(measurement,"features",None))
         else:
             await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
 
@@ -1101,6 +1110,12 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
                         "как он меняется при разгоне или прогреве, и есть ли другие симптомы.")
         if note:
             analysis = esc(note) + "\n\n" + analysis
+        if sound_features:
+            with db() as conn:
+                earlier=acoustics.previous(conn,uid,car["id"])
+            comparison=acoustics.comparison(sound_features,earlier)
+            if comparison:
+                analysis += "\n\n"+esc(comparison)
         previous, service = diagnostic_history(uid, car["id"], symptoms)
         context = diagnostic_history_note(previous, service)
         if context:
@@ -1125,6 +1140,8 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
                     ) VALUES(?,?,?,?,?,?,?,?)""",
                     (uid, car["id"], symptoms, str(path) if path else "", media_type,
                      "Сохранено", now_iso(), analysis)).lastrowid
+                if sound_features:
+                    acoustics.save(conn,diag_id,sound_features)
                 extras.grant_referral(conn,uid)
         if exhausted:
             await state.clear()
@@ -1137,7 +1154,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(f"✅ Обращение сохранено в истории. Осталось обычных проверок этого типа сегодня: {left}."
                              + (f" Бонусных текстовых: {extra_balance}." if extra_balance else ""),
                              reply_markup=main_keyboard())
-        await send_long(message, analysis, reply_markup=feedback_button(diag_id))
+        await send_long(message, analysis, reply_markup=feedback_button(diag_id,bool(sound_features)))
     finally:
         if path and not committed:
             remove_media(path)
@@ -1294,7 +1311,9 @@ async def history_open(callback: CallbackQuery, state: FSMContext):
             text+="\n\n⭐ <b>Отметка владельца о ремонте</b>\n"+extras.OUTCOMES[result["outcome"]]
             if result["note"]:
                 text+="\n"+esc(result["note"])
-        keys=feedback_button(int(number)).inline_keyboard+keys
+        with db() as conn:
+            measured=acoustics.state(conn,callback.from_user.id,int(number)) is not None
+        keys=feedback_button(int(number),measured).inline_keyboard+keys
     await send_long(callback.message,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=keys))
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
@@ -2285,6 +2304,7 @@ async def help_handler(message: Message, state: FSMContext):
         "🚘 Инструменты — смета, отчёт для мастера, топливо, паспорт, результаты ремонта, приглашения и новости.\n"
         "🚨 Помощь в дороге — общие рекомендации и информация для диспетчера.\n"
         "🧰 Расширенные инструменты: статистика, индикаторы, VIN, запрос по деталям, чек-листы, поиск и промокоды. /english — английский справочник.\n"
+        "/app — цифровой гараж (при подключённом веб-адресе). /soundlibrary — личные измерения звука и добровольный вклад.\n"
         "Каждый пользователь видит только свои данные.",
         reply_markup=main_keyboard(),
     )
@@ -2644,7 +2664,7 @@ async def quick_media(message: Message, state: FSMContext):
     prompt = ("Отправь чёткое фото детали или панели без номеров, документов и лиц. "
               "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису для анализа."
               if photo else "Пришли 5–20 секунд звука на стоянке без музыки и речи. "
-              "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, но по ним одним нельзя определить поломку.")
+              "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, доли энергии, всплески и повторение уровня; по одному звуку нельзя определить поломку.")
     await message.answer(f"🚗 <b>{esc(car_label(car))}</b>\n{prompt}\nДо 20 МБ. Можно добавить подпись. "
                          "Успешное обращение сохранится в истории. Описание и параметры авто обрабатываются внешним сервисом.",
                          reply_markup=flow_keyboard())
@@ -2785,9 +2805,11 @@ def extras_menu():
     )
 
 
-def feedback_button(diag_id):
+def feedback_button(diag_id,measured=False):
     keys=extra_keys([("⭐ Указать результат ремонта", f"fb:{diag_id}")]).inline_keyboard
     keys.append([InlineKeyboardButton(text=str(n)+" ★",callback_data=f"v3:rate:{diag_id}:{n}") for n in range(1,6)])
+    if measured:
+        keys.append([InlineKeyboardButton(text="🎙 Мои измерения / вклад",callback_data=f"snd:case:{diag_id}")])
     return InlineKeyboardMarkup(inline_keyboard=keys)
 
 
@@ -3033,6 +3055,12 @@ async def feedback_note(message,state):
         ok=extras.set_feedback(conn,uid,data.get("diag_id"),data.get("outcome"),note)
     await state.clear()
     await message.answer("✅ Отметка сохранена." if ok else "Обращение не найдено.",reply_markup=main_keyboard())
+    if ok and data.get("outcome")=="fixed":
+        with db() as conn:
+            measured=acoustics.state(conn,uid,data.get("diag_id")) is not None
+        if measured:
+            await message.answer("Хочешь добровольно поделиться числовыми измерениями и категорией ремонта? Исходный звук и комментарий не копируются.",
+                reply_markup=sound_keys([("Подробнее",f"snd:case:{data.get('diag_id')}")]))
 
 
 async def show_news(message,uid):
@@ -3272,6 +3300,7 @@ def advanced_menu():
         [("🔎 VIN","vin"),("🔧 Запчасти","parts")],
         [("📋 Чек-листы / Checklists","lists"),("🔍 Поиск истории","search")],
         [("🎁 Промокод","promo"),("English guide","en")],
+        [("🎙 Мои измерения","soundlib")],
         [("← Инструменты","back")])
 
 
@@ -3373,6 +3402,8 @@ async def advanced_screen(message,state,uid,key):
         return await message.answer("🚘 <b>Инструменты АвтоДоктора</b>",reply_markup=extras_menu())
     if key=="stats":
         return await car_stats(message,uid)
+    if key=="soundlib":
+        return await sound_library(message,uid)
     if key in ("lights","enlights","panelphoto") or key.startswith(("light:","enlight:")):
         return await indicator_screen(message,state,uid,key)
     if key in ("lists","enlists") or key.startswith(("list:","enlist:")):
@@ -3567,6 +3598,9 @@ async def health_screen(message):
            f"Пользователей с диагностиками сегодня: {checks}",f"Оценок: {ratings[0]} · средняя: {ratings[1]:.2f}/5" if ratings[0] else "Оценок пока нет",
            f"Реферальных наград: {rewards} · активаций промокодов: {promo}","Ошибки сегодня (UTC):"]
     lines.extend(f"• {label}: {failures.get(k,0)}" for k,label in labels.items())
+    with db() as conn:
+        groups=acoustics.aggregate(conn)
+    lines.append("Группы библиотеки звука (от 5 разных владельцев): "+(", ".join(acoustics.LABELS[k]+": "+str(n) for k,n,_ in groups) or "пока недостаточно данных"))
     lines.append("Это внутренние метрики; если хост выключен, бот не может отправить уведомление сам. Резервные копии локальные.")
     await message.answer("\n".join(lines),reply_markup=admin_keys(HOME),protect_content=True)
 
@@ -3585,6 +3619,140 @@ async def health_alerts(bot):
             return
         with db() as conn:
             advanced.record_notice(conn,kind,count,date,now)
+
+
+# ----- Personal measurements and optional owner-reported acoustic library -----
+class AcousticConsent(StatesGroup):
+    confirm=State()
+
+
+def sound_keys(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=name,callback_data="snd:"+action) for name,action in row]
+        for row in rows
+    ])
+
+
+async def sound_library(message,uid):
+    with db() as conn:
+        rows=acoustics.list_owned(conn,uid)
+    text=["🎙 <b>Мои измерения звука</b>",
+          "АвтоДоктор измеряет частоты, доли энергии, всплески и повторение уровня. Диагноз по этим признакам не подтверждается.",
+          "Если после ремонта проблема устранена, можно добровольно поделиться только числовыми измерениями и выбранной категорией ремонта для будущей проверки качества. Записи, описание и свободный текст не передаются в общий набор."]
+    keys=[]
+    for row in rows:
+        label=("вклад в библиотеку" if row["label"] else "ремонт отмечен" if row["outcome"]=="fixed" else "личная запись")
+        text.append(f"№{row['id']} · {esc((row['created_at'] or '')[:10])} · {esc(car_label(row))} · {label}")
+        keys.append([(f"Запись №{row['id']}",f"case:{row['id']}")])
+    if not rows:
+        text.append("Пока нет новых структурированных измерений. Отправь звук через диагностику.")
+    keys.append([("Отозвать все вклады","withdraw")])
+    await message.answer("\n\n".join(text),reply_markup=sound_keys(*keys))
+
+
+@router.message(Command("soundlibrary"))
+async def sound_library_command(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    await state.clear()
+    await sound_library(message,uid)
+
+
+async def sound_case(message,uid,did,state):
+    with db() as conn:
+        row=acoustics.state(conn,uid,did)
+    if not row:
+        return await message.answer("Измерение не найдено.")
+    await state.clear()
+    rows=[]
+    text=f"🎙 <b>Измерение №{did}</b>\n\n"
+    if row["label"]:
+        text+="В библиотеке: "+acoustics.LABELS.get(row["label"],"другая категория")+". Можно отозвать вклад.\n\n"
+        rows.append([("Отозвать вклад",f"remove:{did}")])
+    if row["outcome"]=="fixed":
+        text+=("Выбери фактически отремонтированный узел, только если проблема действительно исчезла. "
+               "Мы не считаем такую отметку экспертно проверенной. В набор попадут только числовые признаки и выбранная категория; "
+               "связь с твоей записью нужна для отзыва. Аудио, VIN, имя и комментарий в набор не копируются. "
+               "На следующем шаге можно подтвердить или отменить.")
+        rows.extend([[(label,f"pick:{did}:{key}")] for key,label in acoustics.LABELS.items()])
+    else:
+        text+="Для добровольного вклада сначала отметь в истории, какой ремонт помог и что проблема устранена."
+        rows.append([("Указать результат ремонта",f"repair:{did}")])
+    rows.append([("← Мои измерения","list")])
+    await message.answer(text,reply_markup=sound_keys(*rows),protect_content=True)
+
+
+@router.callback_query(F.data.startswith("snd:"))
+async def sound_callback(callback,state):
+    uid=private_uid(callback.message,callback.from_user)
+    if not uid:
+        return await callback.answer("Доступ закрыт.",show_alert=True)
+    await callback.answer()
+    msg=callback.message;key=callback.data[4:];p=key.split(":")
+    if key=="list":
+        await state.clear()
+        return await sound_library(msg,uid)
+    if key=="withdraw":
+        await state.clear()
+        nonce=secrets_token()
+        await state.set_state(AcousticConsent.confirm)
+        await state.update_data(sound_nonce=nonce,sound_action="all")
+        return await msg.answer("Отозвать все свои добровольные вклады? Личная история и записи сохранятся.",
+                                reply_markup=sound_keys([("Подтвердить",f"confirm:{nonce}"),("Отмена","list")]))
+    if len(p)==2 and p[0]=="confirm":
+        data=await state.get_data()
+        if await state.get_state()!=AcousticConsent.confirm.state or p[1]!=data.get("sound_nonce"):
+            return await msg.answer("Подтверждение устарело.")
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if data.get("sound_action")=="all":
+                n=acoustics.revoke_all(conn,uid)
+                status=f"Отозвано вкладов: {n}."
+            elif data.get("sound_action")=="share":
+                ok=acoustics.share(conn,uid,data.get("sound_did"),data.get("sound_label"))
+                status="✅ Вклад сохранён. Спасибо! Отозвать можно через /soundlibrary." if ok else "Измерение или отметка ремонта изменились; вклад не сохранён."
+            else:
+                status="Подтверждение устарело."
+        await state.clear()
+        return await msg.answer(status,reply_markup=sound_keys([("Мои измерения","list")]))
+    if len(p)>=2 and re.fullmatch(r"[0-9]{1,15}",p[1]):
+        did=int(p[1])
+        if len(p)==2 and p[0]=="case":
+            return await sound_case(msg,uid,did,state)
+        if len(p)==2 and p[0]=="repair":
+            await state.clear()
+            return await feedback_menu(msg,uid,did)
+        if len(p)==2 and p[0]=="remove":
+            with db() as conn:
+                acoustics.revoke(conn,uid,did)
+            await state.clear()
+            return await sound_case(msg,uid,did,state)
+        if len(p)==3 and p[0]=="pick" and p[2] in acoustics.LABELS:
+            with db() as conn:
+                row=acoustics.state(conn,uid,did)
+            if not row or row["outcome"]!="fixed":
+                return await msg.answer("Для вклада нужна отметка об устранении проблемы.")
+            await state.clear()
+            nonce=secrets_token()
+            await state.set_state(AcousticConsent.confirm)
+            await state.update_data(sound_nonce=nonce,sound_action="share",sound_did=did,sound_label=p[2])
+            return await msg.answer("Подтверждаешь добровольную передачу числовых измерений №"+str(did)+
+                " и категории «"+acoustics.LABELS[p[2]]+"» для будущего улучшения анализа? Исходный файл, описание и заметки не копируются. Вклад можно отозвать.",
+                reply_markup=sound_keys([("Поделиться",f"confirm:{nonce}"),("Отмена",f"case:{did}")]),protect_content=True)
+
+
+@router.message(Command("app"))
+@router.message(F.text==BTN_APP)
+async def miniapp_entry(message,state):
+    if not private_uid(message):
+        return
+    await state.clear()
+    url=miniapp.app_url()
+    if not url or not MINIAPP_READY:
+        return await message.answer("Цифровой гараж пока не подключён к HTTPS-адресу. Обычный гараж доступен в меню.",reply_markup=main_keyboard())
+    await message.answer("📱 Открой цифровой гараж: автомобили, история, расходы и напоминания. Для доступа используется проверенная подпись Telegram.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть гараж",web_app=WebAppInfo(url=url))]]))
 
 
 @router.callback_query()
@@ -3621,6 +3789,7 @@ async def on_error(event: ErrorEvent):
 # ──────────────────────────── Запуск ────────────────────────────
 
 async def main():
+    global MINIAPP_READY
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("Не найден BOT_TOKEN. Добавь его в GitHub Codespaces Secrets.")
@@ -3639,6 +3808,8 @@ async def main():
         BotCommand(command="more", description="Дополнительные инструменты"),
         BotCommand(command="tools", description="Расширенные инструменты"),
         BotCommand(command="stats", description="Статистика расходов"),
+        BotCommand(command="app", description="Цифровой гараж"),
+        BotCommand(command="soundlibrary", description="Мои измерения звука"),
         BotCommand(command="lights", description="Индикаторы приборной панели"),
         BotCommand(command="vin", description="Расшифровка VIN (NHTSA)"),
         BotCommand(command="parts", description="Запрос по запчастям"),
@@ -3664,7 +3835,14 @@ async def main():
         await bot.session.close()
         raise RuntimeError("Уже подключён webhook. Запуск второго обработчика отменён.")
 
-    logger.info("АвтоДоктор запущен")
+    web_runner=None
+    try:
+        web_runner=await miniapp.start(token,db)
+        MINIAPP_READY=web_runner is not None
+    except Exception as exc:
+        logger.warning("Цифровой гараж не запущен (%s)",type(exc).__name__)
+        MINIAPP_READY=False
+    logger.info("АвтоДоктор запущен; цифровой гараж: %s","готов" if MINIAPP_READY else "не подключён")
     task = asyncio.create_task(reminders(bot))
     news_task = asyncio.create_task(broadcast_worker(bot))
     try:
@@ -3673,6 +3851,9 @@ async def main():
         task.cancel()
         news_task.cancel()
         await asyncio.gather(task,news_task,return_exceptions=True)
+        if web_runner:
+            await web_runner.cleanup()
+        MINIAPP_READY=False
         await bot.session.close()
 
 

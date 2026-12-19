@@ -1,0 +1,306 @@
+"""Authenticated, same-origin Telegram garage. No admin, payment or media endpoints.
+Uses the existing persistent SQLite database and no additional hosting service.
+"""
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+from aiohttp import web
+import advanced
+import extras
+
+STATIC = Path(__file__).resolve().parent / "webapp"
+MAX_AGE = 3600
+MAX_KM = 3_000_000
+
+
+def app_url():
+    value=(os.getenv("AUTODOCTOR_MINIAPP_URL") or os.getenv("APP_URL") or "").strip().rstrip("/")
+    try:
+        split=urlsplit(value)
+        if split.scheme=="https" and split.hostname and not (split.username or split.password or split.port or split.path or split.query or split.fragment):
+            return value+"/app"
+    except ValueError:
+        pass
+    return ""
+
+
+def validate_init_data(raw,token,now=None):
+    """Telegram HMAC validation (all received fields except hash), max one hour."""
+    if not isinstance(raw,str) or not 1<=len(raw)<=8192:
+        raise ValueError("auth")
+    if len(token)<8:
+        raise ValueError("auth")
+    pairs=parse_qsl(raw,keep_blank_values=True,strict_parsing=True,max_num_fields=24,encoding="utf-8",errors="strict")
+    data=dict(pairs)
+    if len(data)!=len(pairs) or any(not re.fullmatch(r"[a-zA-Z0-9_]{1,64}",key) or "\n" in value or "\r" in value for key,value in pairs):
+        raise ValueError("auth")
+    received=data.pop("hash","")
+    if not re.fullmatch(r"[0-9a-f]{64}",received):
+        raise ValueError("auth")
+    check="\n".join(f"{key}={value}" for key,value in sorted(data.items()))
+    secret=hmac.digest(b"WebAppData",token.encode(),"sha256")
+    expected=hmac.new(secret,check.encode(),"sha256").hexdigest()
+    if not hmac.compare_digest(received,expected):
+        raise ValueError("auth")
+    now=int(time.time()) if now is None else int(now)
+    if not re.fullmatch(r"[0-9]{1,12}",data.get("auth_date","")):
+        raise ValueError("auth")
+    stamp=int(data["auth_date"])
+    if not -30<=now-stamp<=MAX_AGE:
+        raise ValueError("expired")
+    user=json.loads(data.get("user",""))
+    if not isinstance(user,dict) or type(user.get("id")) is not int or not 0<user["id"]<2**52 or user.get("is_bot") or data.get("chat_type") in {"group","supergroup","channel"}:
+        raise ValueError("auth")
+    return user["id"]
+
+
+def init(conn):
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS miniapp_ops(
+      uid INTEGER NOT NULL, op_id TEXT NOT NULL, action TEXT NOT NULL,
+      car_id INTEGER NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(uid,op_id));
+    CREATE INDEX IF NOT EXISTS miniapp_ops_created ON miniapp_ops(created);
+    """)
+
+
+def text_field(value,max_len,required=False):
+    if not isinstance(value,str):
+        raise ValueError("Проверь текстовые поля.")
+    value=value.strip()
+    if len(value)>max_len or (required and not value) or any(ord(ch)<32 and ch not in "\r\n\t" for ch in value):
+        raise ValueError("Проверь длину заполненных полей.")
+    return value
+
+
+def int_field(value,required=False):
+    if value in ("",None) and not required:
+        return None
+    if isinstance(value,bool) or not isinstance(value,(int,str)) or not re.fullmatch(r"[0-9]{1,7}",str(value)):
+        raise ValueError("Пробег — целое число в километрах.")
+    number=int(value)
+    if not 0<=number<=MAX_KM:
+        raise ValueError("Проверь пробег.")
+    return number
+
+
+def date_field(value,future=False):
+    if not isinstance(value,str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",value):
+        raise ValueError("Укажи действительную дату.")
+    try:
+        date=datetime.strptime(value,"%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("Укажи действительную дату.") from None
+    today=datetime.now(timezone.utc).date()
+    if (future and (date<today or date>today+timedelta(days=365*20))) or (not future and (date>today or date.year<1950)):
+        raise ValueError("Проверь дату.")
+    return date.isoformat()
+
+
+def short(value,n=150):
+    return str(value or "")[:n]
+
+
+def mileage(value):
+    digits=re.sub(r"\D","",str(value or ""))
+    return min(MAX_KM,int(digits)) if 0<len(digits)<=12 else None
+
+
+def plans(conn,uid,cid):
+    return conn.execute("""SELECT title,due,km FROM (
+        SELECT m.title,m.due,m.km FROM maintenance m JOIN cars c ON m.car_id=c.id
+         WHERE c.user_id=? AND c.id=? AND coalesce(m.notified,0)<2
+        UNION ALL SELECT m.title,m.due,m.km FROM maintenance_tasks m JOIN cars c ON m.car_id=c.id
+         WHERE c.user_id=? AND c.id=? AND m.completed=0
+        ) ORDER BY coalesce(due,'9999-12-31'),coalesce(km,3000001) LIMIT 20""",(uid,cid,uid,cid)).fetchall()
+
+
+def snapshot(conn,uid,requested=None):
+    # Every query scopes by the verified UID. Never return file paths, IDs of other
+    # users, bot credentials, raw payment records, support messages or VIN.
+    rows=conn.execute("""SELECT c.*,s.selected_car_id FROM cars c
+        LEFT JOIN user_settings s ON s.user_id=c.user_id
+        WHERE c.user_id=? ORDER BY c.id DESC LIMIT 50""",(uid,)).fetchall()
+    cars=[dict(id=r["id"],name=short(r["name"]),make=short(r["make"]),model=short(r["model"]),
+        year=short(r["year"],4),engine=short(r["engine"],100),mileage=mileage(r["mileage"])) for r in rows]
+    selected=next((r for r in rows if r["id"]==r["selected_car_id"]),rows[0] if rows else None)
+    if requested is not None:
+        selected=next((r for r in rows if r["id"]==requested),None)
+    if not selected:
+        return {"cars":cars,"selected":None}
+    cid=selected["id"]
+    months,costs=advanced.cost_history(conn,uid,cid)
+    history=conn.execute("""SELECT kind,stamp,title,detail,amount,currency,km FROM (
+        SELECT 'service' kind,date stamp,title,details detail,cost_minor amount,currency,mileage km
+        FROM service_records WHERE user_id=? AND car_id=?
+        UNION ALL SELECT 'diag',created_at,coalesce(symptoms,''),analysis,NULL,NULL,NULL
+        FROM diagnostics WHERE user_id=? AND car_id=?) ORDER BY stamp DESC LIMIT 24""",(uid,cid,uid,cid)).fetchall()
+    fuel=extras.fuel_summary(conn,uid,cid)
+    counts=conn.execute("""SELECT
+         (SELECT COUNT(*) FROM service_records WHERE user_id=? AND car_id=?),
+         (SELECT COUNT(*) FROM diagnostics WHERE user_id=? AND car_id=?)""",(uid,cid,uid,cid)).fetchone()
+    total={currency:[{"month":month,"service":v.get((month,"service"),0),"fuel":v.get((month,"fuel"),0)} for month in months] for currency,v in costs.items()}
+    return {"cars":cars,"selected":cid,"stats":{"costs":total,"fuelCount":fuel["count"],"consumption":fuel["consumption"],
+        "mileage":advanced.mileage_history(conn,uid,cid),"fuelCycles":advanced.fuel_cycles(conn,uid,cid),
+        "serviceCount":counts[0],"diagCount":counts[1]},
+        "history":[{"kind":k,"date":short(stamp,10),"title":short(title,200),"detail":short(re.sub(r"</?(?:b|i|code)>","",str(detail or "")),700),
+                    "amount":amount,"currency":currency,"mileage":mileage(km)} for k,stamp,title,detail,amount,currency,km in history],
+        "plans":[{"title":short(title,100),"date":due,"mileage":km} for title,due,km in plans(conn,uid,cid)]}
+
+
+def perform(conn,uid,data):
+    action=data.get("action")
+    if action=="view":
+        requested=data.get("car")
+        if requested is not None and (type(requested) is not int or not 0<requested<2**53):
+            raise ValueError("Автомобиль не найден.")
+        result=snapshot(conn,uid,requested)
+        if requested is not None and result["selected"] is None:
+            raise ValueError("Автомобиль не найден.")
+        return result
+    cid=data.get("car")
+    if type(cid) is not int or not 0<cid<2**53 or action not in ("select","mileage","service","plan"):
+        raise ValueError("Неверное действие.")
+    conn.execute("BEGIN IMMEDIATE")
+    car=conn.execute("SELECT id,mileage FROM cars WHERE user_id=? AND id=?",(uid,cid)).fetchone()
+    if not car:
+        raise ValueError("Автомобиль не найден.")
+    if action=="select":
+        conn.execute("""INSERT INTO user_settings(user_id,selected_car_id) VALUES(?,?) ON CONFLICT(user_id)
+            DO UPDATE SET selected_car_id=excluded.selected_car_id""",(uid,cid))
+    elif action=="mileage":
+        km=int_field(data.get("mileage"),True)
+        old=mileage(car["mileage"])
+        if old is not None and km<old:
+            raise ValueError("Новый пробег меньше текущего. Для исправления открой редактирование в чате.")
+        conn.execute("UPDATE cars SET mileage=? WHERE user_id=? AND id=?",(str(km),uid,cid))
+    else:
+        op=data.get("operation")
+        if not isinstance(op,str) or not re.fullmatch(r"[0-9a-f]{32}",op):
+            raise ValueError("Повтори действие через форму.")
+        previous=conn.execute("SELECT action,car_id FROM miniapp_ops WHERE uid=? AND op_id=?",(uid,op)).fetchone()
+        if previous:
+            if tuple(previous)!=(action,cid):
+                raise ValueError("Повтори действие через форму.")
+            return snapshot(conn,uid,cid)
+        title=text_field(data.get("title",""),75 if action=="plan" else 120,True)
+        km=int_field(data.get("mileage"))
+        if action=="service":
+            date=date_field(data.get("date"))
+            detail=text_field(data.get("details",""),500)
+            amount=data.get("amount","")
+            currency=data.get("currency","RUB")
+            if currency not in ("RUB","EUR","USD"):
+                raise ValueError("Выбери валюту.")
+            minor=None
+            if amount!="":
+                if not isinstance(amount,str) or not re.fullmatch(r"[0-9]{1,9}(?:[.,][0-9]{1,2})?",amount):
+                    raise ValueError("Укажи корректную сумму.")
+                number=Decimal(amount.replace(",","."))
+                if not 0<=number<=100_000_000:
+                    raise ValueError("Проверь сумму.")
+                minor=int(number*100)
+            conn.execute("""INSERT INTO service_records(user_id,car_id,title,details,mileage,date,cost_minor,currency)
+                VALUES(?,?,?,?,?,?,?,?)""",(uid,cid,title,detail,str(km) if km is not None else "",date,minor,currency if minor is not None else None))
+            if km is not None and (mileage(car["mileage"]) is None or km>mileage(car["mileage"])):
+                conn.execute("UPDATE cars SET mileage=? WHERE id=? AND user_id=?",(str(km),cid,uid))
+        else:
+            due=date_field(data["date"],True) if data.get("date") else None
+            if (km is None and due is None) or km==0:
+                raise ValueError("Укажи дату или положительный пробег.")
+            items=plans(conn,uid,cid)
+            if any((row[0].casefold(),row[1],row[2])==(title.casefold(),due,km) for row in items):
+                raise ValueError("Такое напоминание уже есть.")
+            if len(items)>=20:
+                raise ValueError("Максимум 20 активных напоминаний на автомобиль.")
+            conn.execute("INSERT INTO maintenance_tasks(car_id,title,due,km,created_at) VALUES(?,?,?,?,?)",
+                         (cid,title,due,km,datetime.now().isoformat(timespec="seconds")))
+        conn.execute("INSERT INTO miniapp_ops VALUES(?,?,?,?,?)",(uid,op,action,cid,int(time.time())))
+        conn.execute("DELETE FROM miniapp_ops WHERE created<?",(int(time.time())-86400*7,))
+    return snapshot(conn,uid,cid)
+
+
+def make_app(token,db_factory):
+    gate=asyncio.Semaphore(2)
+    global_count=[0,0]
+    user_counts={}
+    @web.middleware
+    async def safeguards(request,handler):
+        # Never allow unbounded body or DB/CPU work from anonymous requests.
+        tick=int(time.monotonic()//60)
+        if global_count[0]!=tick:
+            global_count[:]=[tick,0];user_counts.clear()
+        if global_count[1]>=180:
+            response=web.json_response({"error":"Слишком много запросов. Повтори через минуту."},status=429)
+        else:
+            global_count[1]+=1
+            try:
+                response=await handler(request)
+            except web.HTTPException as exc:
+                response=exc
+            except Exception:
+                response=web.json_response({"error":"Гараж временно недоступен. Повтори позже."},status=503)
+        response.headers.update({
+            "Cache-Control":"no-store", "X-Content-Type-Options":"nosniff", "Referrer-Policy":"no-referrer",
+            "Content-Security-Policy":"default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org",
+            "Permissions-Policy":"camera=(), microphone=(), geolocation=()",
+        })
+        return response
+
+    app=web.Application(client_max_size=16*1024,middlewares=[safeguards])
+    async def asset(request):
+        name={"/app":"index.html","/app/":"index.html","/app/style.css":"style.css","/app/app.js":"app.js"}.get(request.path)
+        if not name:
+            raise web.HTTPNotFound()
+        return web.FileResponse(STATIC/name)
+
+    async def api(request):
+        if request.content_type!="application/json":
+            return web.json_response({"error":"Неверный формат."},status=415)
+        try:
+            data=await asyncio.wait_for(request.json(),timeout=5)
+            if not isinstance(data,dict):
+                raise ValueError()
+            uid=validate_init_data(data.get("initData"),token)
+        except (ValueError,TypeError,UnicodeError,asyncio.TimeoutError):
+            return web.json_response({"error":"Открой приложение заново через Telegram."},status=401)
+        if user_counts.get(uid,0)>=30 or gate.locked():
+            return web.json_response({"error":"Слишком много запросов. Повтори немного позже."},status=429)
+        user_counts[uid]=user_counts.get(uid,0)+1
+        async with gate:
+            def work():
+                with db_factory() as conn:
+                    return perform(conn,uid,data)
+            try:
+                result=await asyncio.to_thread(work)
+            except ValueError as exc:
+                return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
+        return web.json_response(result)
+
+    for path in ("/app","/app/","/app/style.css","/app/app.js"):
+        app.router.add_get(path,asset)
+    app.router.add_post("/app/api",api)
+    return app
+
+
+async def start(token,db_factory):
+    if not app_url():
+        return None
+    value=os.getenv("PORT","")
+    if not re.fullmatch(r"[0-9]{1,5}",value) or not 1024<=int(value)<=65535:
+        return None
+    runner=web.AppRunner(make_app(token,db_factory),access_log=None,shutdown_timeout=5)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner,"0.0.0.0",int(value)).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    return runner
