@@ -13,6 +13,7 @@
 """
 import asyncio
 import time
+import uuid
 from datetime import timezone
 from aiogram.types import BufferedInputFile, LabeledPrice, PreCheckoutQuery
 from aiogram.fsm.storage.memory import SimpleEventIsolation
@@ -53,7 +54,7 @@ from aiogram.types import (
 
 DB_PATH = Path(os.getenv("DB_PATH", "autodoctor.db"))
 MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "autodoctor_media"))
-MEDIA_DIR.mkdir(exist_ok=True)
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024  # лимит Telegram Bot API на скачивание
 MAX_TEXT = 500
@@ -113,7 +114,7 @@ ADD_STEPS = [
 
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -253,13 +254,27 @@ def delete_car(user_id: int, car_id: int) -> bool:
         )
     for row in media:
         try:
-            Path(row["media_path"]).unlink(missing_ok=True)
+            remove_media(row["media_path"])
         except OSError:
             logger.warning("Не удалось удалить файл %s", row["media_path"])
     return True
 
 
 # ──────────────────────────── Вспомогательное ────────────────────────────
+
+def remove_media(value) -> None:
+    if not value:
+        return
+    path = Path(value)
+    try:
+        # Never unlink a database, secret, or other file referenced by a bad old row.
+        if path.resolve().is_relative_to(MEDIA_DIR.resolve()):
+            path.unlink(missing_ok=True)
+        else:
+            logger.warning("Пропущен путь вне каталога медиа")
+    except OSError:
+        logger.warning("Не удалось удалить медиа")
+
 
 def esc(value) -> str:
     """Экранирование пользовательского текста для HTML-режима Telegram."""
@@ -295,6 +310,8 @@ def validate_field(field: str, text: Optional[str], required: bool = False):
             return False, "Это поле обязательное. Напиши значение."
         return True, ""
     text = clean(text)
+    if field in {"name", "make", "model", "engine", "title"}:
+        text = " ".join(text.split())[:120]
     if field == "year":
         if not re.fullmatch(r"\d{4}", text):
             return False, "Год должен состоять из 4 цифр, например 2015. Или напиши «—»."
@@ -332,23 +349,33 @@ def car_details(car) -> str:
 
 
 async def send_long(message: Message, text: str, **kwargs) -> None:
-    """Делит длинный текст на части (лимит Telegram — 4096 символов)."""
-    chunks, current = [], ""
-    for line in text.split("\n"):
-        if len(current) + len(line) + 1 > 3800:
-            if current.strip():
-                chunks.append(current)
-            current = ""
-        if len(line) > 3700:
-            raw = plain(line)
-            chunks.extend(esc(raw[i:i+700]) for i in range(0, len(raw), 700))
-            continue
-        current += line + "\n"
-    if current.strip():
-        chunks.append(current)
-    for i, chunk in enumerate(chunks):
-        await message.answer(chunk, **(kwargs if i == len(chunks) - 1 else {}))
+    """Short replies keep HTML; long replies use readable plain text and safe chunks."""
+    def units(value):
+        return len(value.encode("utf-16-le")) // 2
 
+    if units(text) <= 3800:
+        await message.answer(text, **kwargs)
+        return
+    chunks, current = [], ""
+    for line in plain(text).splitlines(keepends=True):
+        # Even 1,800 supplementary Unicode characters fit the Telegram UTF-16 limit.
+        while units(line) > 3600:
+            part, line = line[:1800], line[1800:]
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            chunks.append(part)
+        if units(current + line) > 3600:
+            if current:
+                chunks.append(current.rstrip())
+            current = ""
+        current += line
+    if current.strip():
+        chunks.append(current.rstrip())
+    for i, chunk in enumerate(chunks):
+        options = dict(kwargs) if i == len(chunks) - 1 else {}
+        options["parse_mode"] = None
+        await message.answer(chunk, **options)
 
 # ──────────────────────────── Клавиатуры ────────────────────────────
 
@@ -391,10 +418,10 @@ def car_actions_inline(car_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def edit_fields_inline() -> InlineKeyboardMarkup:
+def edit_fields_inline(car_id: int) -> InlineKeyboardMarkup:
     items = list(CAR_FIELDS.items())
     rows = [
-        [InlineKeyboardButton(text=label, callback_data=f"editf:{key}")
+        [InlineKeyboardButton(text=label, callback_data=f"editf:{car_id}:{key}")
          for key, label in items[i:i + 2]]
         for i in range(0, len(items), 2)
     ]
@@ -408,6 +435,7 @@ class AddCar(StatesGroup):
 
 
 class EditCar(StatesGroup):
+    field = State()
     value = State()
 
 
@@ -435,6 +463,10 @@ CRITICAL_RULES = [
      "Перегрев двигателя"),
     (r"дым|запах гари|горит проводк|запах бензин|течёт бензин|течет бензин",
      "Дым, запах гари или бензина"),
+    (r"рул\w*.*(заклини|не поворач|не управ|пропал управ)|потер\w*.*управлен",
+     "Потеря рулевого управления"),
+    (r"горит.*(красн\w*.*масленк|красн\w*.*масл)|масленк\w*.*красн|давлени\w* масл\w*.*(низк|пропал)",
+     "Возможная потеря давления масла"),
 ]
 
 SYMPTOM_RULES = [
@@ -573,17 +605,22 @@ async def analyze_with_groq(symptoms: str, car, image=None, measurement="") -> O
         return None
 
 
+def critical_warnings(text: str) -> list[str]:
+    normalized = " ".join((text or "").casefold().split())
+    return list(dict.fromkeys(title for pattern, title in CRITICAL_RULES
+                              if re.search(pattern, normalized)))
+
+
 def analyze_symptoms(text: str) -> str:
     """Возвращает текст с подсказкой по описанию симптомов."""
-    low = (text or "").lower()
+    low = " ".join((text or "").lower().split())
     parts = []
 
-    for pattern, title in CRITICAL_RULES:
-        if re.search(pattern, low):
-            parts.append(
-                f"🚨 <b>{title}.</b> Лучше не ехать дальше: остановитесь в безопасном "
-                "месте и вызовите эвакуатор или мастера."
-            )
+    for title in critical_warnings(low):
+        parts.append(
+            f"🚨 <b>{title}.</b> Не продолжай движение: остановись в безопасном "
+            "месте и обратись за профессиональной помощью."
+        )
 
     found = [r for r in SYMPTOM_RULES if re.search(r[0], low)][:3]
     if found:
@@ -626,113 +663,130 @@ def extract_media(message: Message):
 
 async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
-    car = get_car(message.from_user.id, data.get("car_id", 0))
+    uid = message.from_user.id
+    car = get_car(uid, data.get("car_id", 0))
     if not car:
         await state.clear()
         await message.answer("Автомобиль не найден. Выбери его в гараже.", reply_markup=main_keyboard())
         return
 
-    saved_path, media_type = "", ""
-    media = extract_media(message)
-    uid = message.from_user.id
-    day = datetime.now(timezone.utc).date().isoformat()
-    kind = ("photo" if media[2] in {".jpg", ".jpeg", ".png", ".webp"} else "sound") if media else "text"
-    if used(uid, kind, day) >= allowance(uid, kind):
-        if any(re.search(rule, (message.caption or "").lower()) for rule, _ in CRITICAL_RULES):
-            await message.answer("🚨 Остановись в безопасном месте и обратись за помощью.")
-        await state.clear()
-        return await message.answer("Дневной лимит этого вида проверок исчерпан. Обновление в 00:00 UTC. Тарифы — /terms.",
-                                    reply_markup=main_keyboard())
-    if media:
-        file_id, media_type, suffix, size = media
-        if data.get("mode") == BTN_SOUND and suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-            return await message.answer("Для звука пришли запись или видео.")
-        if suffix not in ALLOWED_SUFFIXES:
-            await message.answer(
-                "Этот формат не подходит. Отправь аудио, голосовое, видео или фото "
-                "(mp3, wav, ogg, m4a, mp4, mov, jpg, png) или напиши «Пропустить»."
-            )
-            return
-        if size and size > MAX_MEDIA_BYTES:
-            await message.answer("Файл больше 20 МБ. Отправь файл меньшего размера.")
-            return
-        photo = suffix in {".jpg", ".jpeg", ".png", ".webp"}
-        if photo and not data.get("photo_ok"):
-            await state.update_data(photo_ok=True)
-            await message.answer("Для распознавания уменьшенная копия снимка будет передана внешнему "
-                                 "сервису. Убери лица, номера и документы. Если согласен, отправь фото ещё раз. "
-                                 "Иначе нажми «Пропустить» или /cancel.")
-            return
-        if data.get("mode") == BTN_PHOTO and not photo:
-            return await message.answer("Формат не подходит выбранному режиму. Выбери другой файл или /cancel.")
-        filename = f"{message.from_user.id}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{suffix}"
-        path = MEDIA_DIR / filename
-        try:
-            await bot.download(file_id, destination=path)
-            if path.stat().st_size > MAX_MEDIA_BYTES:
-                path.unlink(missing_ok=True)
-                return await message.answer("Нужен файл до 20 МБ.")
-            saved_path = str(path)
-        except Exception:
-            path.unlink(missing_ok=True)
-            logger.warning("Не удалось скачать медиафайл")
-            await message.answer("Не получилось сохранить файл. Попробуй отправить его ещё раз.")
-            return
-
-    symptoms = data.get("symptoms") or clean(message.caption, 800)
-    warnings = [title for pattern, title in CRITICAL_RULES if re.search(pattern, symptoms.lower())]
+    # A caption can contain essential additional details, including emergency symptoms.
+    description = clean(data.get("symptoms"), 1000)
+    caption = clean(getattr(message, "caption", None), 800)
+    symptoms = "\n".join(dict.fromkeys(x for x in (description, caption) if x))
+    warnings = critical_warnings(symptoms)
     prefix = ""
     if warnings:
-        prefix = "🚨 " + ", ".join(warnings) + ". Остановись в безопасном месте и обратись за помощью.\n"
+        prefix = ("🚨 " + ", ".join(warnings) +
+                  ". Остановись в безопасном месте и обратись за помощью.\n")
         await message.answer(prefix)
-    await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
-    image, measurement, note = None, "", ""
-    if media:
-        try:
-            async with MEDIA_SLOTS:
-                if photo:
-                    image = await asyncio.to_thread(preview, path)
-                else:
-                    measurement = await asyncio.to_thread(sound, path)
-                    note = "🎙 " + measurement
-        except Exception as exc:
-            logger.warning("Обработка файла (%s)", type(exc).__name__)
-            note = "Файл сохранён, но прочитать его не удалось. Попробуй другую запись или снимок."
-    analysis = None
-    if symptoms or image:
-        analysis = await analyze_with_groq(symptoms, car, image, measurement)
-    count_check = not media or bool(image and analysis) or bool(measurement.startswith("Измерено"))
-    if image and not analysis and symptoms:
-        analysis = await analyze_with_groq(symptoms, car)
-        note = "📸 Фото не распознано. Оценка только по описанию."
-    if image and not analysis:
-        note = "📸 Снимок сохранён. Распознавание сейчас недоступно."
-    if not count_check:
-        note += " Лимит не списан."
-    if analysis:
-        analysis = prefix + analysis
-    elif symptoms:
-        analysis = analyze_symptoms(symptoms)
-    else:
-        analysis = "Для оценки причин добавь описание и условия появления симптома в следующем обращении."
-    if note:
-        analysis = esc(note) + "\n\n" + analysis
-    analysis = "🚗 <b>" + esc(car_label(car)) + "</b>\n" + analysis
-    with db() as conn:
-        if count_check:
-            conn.execute("""INSERT INTO daily_usage VALUES(?,?,?,1)
-                ON CONFLICT(uid,kind,day) DO UPDATE SET n=n+1""", (uid,kind,day))
-        conn.execute(
-            """INSERT INTO diagnostics(
-                   user_id,car_id,symptoms,media_path,media_type,status,created_at,analysis
-               ) VALUES(?,?,?,?,?,?,?,?)""",
-            (message.from_user.id, car["id"], symptoms, saved_path, media_type,
-             "Сохранено", now_iso(), analysis),
-        )
-    await state.clear()
-    await message.answer("✅ Обращение сохранено. Результат анализа добавлен в историю.", reply_markup=main_keyboard())
-    await send_long(message, analysis)
 
+    media = extract_media(message)
+    photos = {".jpg", ".jpeg", ".png", ".webp"}
+    kind = ("photo" if media[2] in photos else "sound") if media else "text"
+    day = datetime.now(timezone.utc).date().isoformat()
+    limit = allowance(uid, kind)
+    if used(uid, kind, day) >= limit:
+        await state.clear()
+        return await message.answer("Дневной лимит этого вида проверок исчерпан. "
+                                    "Обновление в 00:00 UTC. Остатки — /limits, тарифы — /terms.",
+                                    reply_markup=main_keyboard())
+
+    path = None
+    committed = False
+    media_type, image, measurement, note = "", None, "", ""
+    try:
+        if media:
+            file_id, media_type, suffix, size = media
+            photo = suffix in photos
+            if data.get("mode") == BTN_SOUND and photo:
+                return await message.answer("В режиме звука пришли запись или видео.")
+            if data.get("mode") == BTN_PHOTO and not photo:
+                return await message.answer("В режиме фото пришли снимок или /cancel.")
+            if suffix not in ALLOWED_SUFFIXES:
+                return await message.answer("Формат не поддерживается. Пришли аудио, видео или фото до 20 МБ.")
+            if size is not None and (size <= 0 or size > MAX_MEDIA_BYTES):
+                return await message.answer("Нужен непустой файл до 20 МБ.")
+            if photo and not data.get("photo_ok"):
+                await state.update_data(photo_ok=True)
+                return await message.answer(
+                    "Для распознавания уменьшенная копия снимка будет передана внешнему сервису. "
+                    "Убери лица, номера и документы. Если согласен, отправь снимок ещё раз. "
+                    "Иначе нажми «Пропустить» или /cancel.")
+
+            path = MEDIA_DIR / f"{uid}_{uuid.uuid4().hex}{suffix}"
+            await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
+            try:
+                # Bound simultaneous downloads and decoders, not only the CPU work.
+                async with MEDIA_SLOTS:
+                    await asyncio.wait_for(bot.download(file_id, destination=path), timeout=45)
+                    if not 0 < path.stat().st_size <= MAX_MEDIA_BYTES:
+                        return await message.answer("Нужен непустой файл до 20 МБ. Лимит не списан.")
+                    path.chmod(0o600)
+                    if photo:
+                        image = await asyncio.to_thread(preview, path)
+                    else:
+                        measurement = await asyncio.to_thread(sound, path)
+            except Exception as exc:
+                logger.warning("Не удалось обработать медиа (%s)", type(exc).__name__)
+                return await message.answer("Не удалось прочитать файл. Пришли другую запись или снимок. "
+                                            "Лимит не списан, неудачный файл не сохранён.")
+            if not photo:
+                if not measurement.startswith("Измерено"):
+                    return await message.answer("🎙 " + measurement + " Лимит не списан. Пришли новую запись.")
+                note = "🎙 " + measurement
+        else:
+            await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
+
+        analysis = None
+        if symptoms or image:
+            analysis = await analyze_with_groq(symptoms, car, image, measurement)
+        if image and not analysis:
+            return await message.answer("📸 Распознавание фото сейчас недоступно. "
+                                        "Лимит не списан; попробуй позже или выбери текстовую диагностику.")
+        if analysis:
+            analysis = prefix + analysis
+        elif symptoms:
+            analysis = analyze_symptoms(symptoms)
+        else:
+            analysis = ("По измерению звука нельзя установить причину поломки. "
+                        "В следующем обращении добавь в подпись, где и когда слышен шум, "
+                        "как он меняется при разгоне или прогреве, и есть ли другие симптомы.")
+        if note:
+            analysis = esc(note) + "\n\n" + analysis
+        analysis = "🚗 <b>" + esc(car_label(car)) + "</b>\n" + analysis
+
+        # The quota check and history write must be one atomic transaction.
+        limit = allowance(uid, kind)
+        exhausted = False
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT n FROM daily_usage WHERE uid=? AND kind=? AND day=?",
+                               (uid, kind, day)).fetchone()
+            n = row[0] if row else 0
+            if n >= limit:
+                exhausted = True
+            else:
+                conn.execute("""INSERT INTO daily_usage VALUES(?,?,?,1)
+                    ON CONFLICT(uid,kind,day) DO UPDATE SET n=n+1""", (uid, kind, day))
+                conn.execute("""INSERT INTO diagnostics(
+                    user_id,car_id,symptoms,media_path,media_type,status,created_at,analysis
+                    ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (uid, car["id"], symptoms, str(path) if path else "", media_type,
+                     "Сохранено", now_iso(), analysis))
+        if exhausted:
+            await state.clear()
+            return await message.answer("Дневной лимит исчерпан. Остатки — /limits.",
+                                        reply_markup=main_keyboard())
+        committed = True
+        await state.clear()
+        left = max(0, limit - n - 1)
+        await message.answer(f"✅ Обращение сохранено в истории. Осталось проверок этого типа сегодня: {left}.",
+                             reply_markup=main_keyboard())
+        await send_long(message, analysis)
+    finally:
+        if path and not committed:
+            remove_media(path)
 
 # ──────────────────────────── Экраны ────────────────────────────
 
@@ -768,7 +822,7 @@ async def show_service(message: Message, user_id: int) -> None:
     text = f"🛠 <b>Обслуживание: {esc(car_label(car))}</b>\n\n"
     if not rows:
         text += "Записей пока нет."
-    buttons = [[InlineKeyboardButton(text="➕ Добавить запись", callback_data="svc:add")]]
+    buttons = [[InlineKeyboardButton(text="➕ Добавить запись", callback_data=f"svc:add:{car['id']}")]]
     for r in rows:
         text += f"• <b>{esc(r['title'])}</b> — {esc(r['date'])}\n"
         if r["mileage"]:
@@ -782,65 +836,94 @@ async def show_service(message: Message, user_id: int) -> None:
     await send_long(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
-async def show_history(message: Message, user_id: int) -> None:
+HISTORY_PAGE_SIZE = 5
+
+
+def history_page(user_id: int, page: int = 0):
+    """List all history, both types, ordered by date, without exposing other users."""
     with db() as conn:
-        diag = conn.execute(
-            """SELECT d.*, c.make, c.model, c.name FROM diagnostics d
-               JOIN cars c ON c.id=d.car_id
-               WHERE d.user_id=? ORDER BY d.id DESC LIMIT 10""", (user_id,)
-        ).fetchall()
-        service = conn.execute(
-            """SELECT s.*, c.make, c.model, c.name FROM service_records s
-               JOIN cars c ON c.id=s.car_id
-               WHERE s.user_id=? ORDER BY s.id DESC LIMIT 10""", (user_id,)
-        ).fetchall()
+        total = conn.execute("""SELECT
+            (SELECT COUNT(*) FROM diagnostics d JOIN cars c ON c.id=d.car_id
+               WHERE d.user_id=? AND c.user_id=?) +
+            (SELECT COUNT(*) FROM service_records d JOIN cars c ON c.id=d.car_id
+               WHERE d.user_id=? AND c.user_id=?)""", (user_id,) * 4).fetchone()[0]
+        last = max(0, (total - 1) // HISTORY_PAGE_SIZE)
+        page = min(max(0, page), last)
+        rows = conn.execute("""SELECT 'd' AS kind,d.id,replace(d.created_at,'T',' ') AS stamp,
+            d.symptoms AS title,c.make,c.model,c.name FROM diagnostics d JOIN cars c ON c.id=d.car_id
+            WHERE d.user_id=? AND c.user_id=?
+            UNION ALL
+            SELECT 's',s.id,s.date,s.title,c.make,c.model,c.name FROM service_records s
+            JOIN cars c ON c.id=s.car_id WHERE s.user_id=? AND c.user_id=?
+            ORDER BY stamp DESC,id DESC,kind LIMIT ? OFFSET ?""",
+            (user_id,) * 4 + (HISTORY_PAGE_SIZE, page * HISTORY_PAGE_SIZE)).fetchall()
+    return rows, total, page, last
 
-    if not diag and not service:
-        await message.answer(
-            "История пока пустая. Добавь запись обслуживания или обращение в диагностику.",
-            reply_markup=main_keyboard(),
-        )
-        return
 
-    separator = "━━━━━━━━━━━━━━━━━━"
-    text = "📚 <b>ИСТОРИЯ АВТОМОБИЛЕЙ</b>\n"
-    text += "Последние записи по диагностике и обслуживанию.\n\n"
+def history_detail(user_id: int, kind: str, record_id: int):
+    table = {"d": "diagnostics", "s": "service_records"}.get(kind)
+    if not table:
+        return None
+    with db() as conn:
+        return conn.execute(f"""SELECT r.*,c.make,c.model,c.name FROM {table} r
+            JOIN cars c ON c.id=r.car_id WHERE r.id=? AND r.user_id=? AND c.user_id=?""",
+            (record_id, user_id, user_id)).fetchone()
 
-    if diag:
-        text += "🔍 <b>ДИАГНОСТИКА</b>\n"
-        text += "<i>Обращения по неисправностям</i>\n\n"
-        for index, d in enumerate(diag, 1):
-            name = " ".join(x for x in [d["make"], d["model"]] if x) or d["name"]
-            date = (d["created_at"] or "")[:16].replace("T", " ")
-            symptoms = (d["symptoms"] or "").strip()
-            text += f"{separator}\n"
-            text += f"🔧 <b>Обращение №{index}</b>\n"
-            text += f"🚗 <b>Автомобиль:</b> {esc(name)}\n"
-            text += f"🗓 <b>Дата:</b> {esc(date or 'Не указана')}\n"
-            text += f"📝 <b>Что беспокоит:</b>\n{esc(symptoms[:300]) if symptoms else 'Описание не указано'}\n"
-            if d["media_type"]:
-                text += f"📎 <b>Вложение:</b> {esc(d['media_type'])}\n"
-            if d["analysis"]:
-                text += f"\n🔎 <b>Результат</b>\n{esc(plain(d['analysis'])[:700])}\n"
-            text += f"\n📌 <b>Статус:</b> {esc(d['status'])}\n\n"
 
-    if service:
-        text += f"\n{separator}\n"
-        text += "🛠 <b>ОБСЛУЖИВАНИЕ</b>\n"
-        text += "<i>Выполненные работы и замены</i>\n"
-        for index, s in enumerate(service, 1):
-            name = " ".join(x for x in [s["make"], s["model"]] if x) or s["name"]
-            text += f"\n{separator}\n"
-            text += f"🧰 <b>Запись №{index}</b>\n"
-            text += f"🚗 <b>Автомобиль:</b> {esc(name)}\n"
-            text += f"🗓 <b>Дата:</b> {esc(s['date'])}\n"
-            text += f"🔩 <b>Работа:</b> {esc(s['title'])}\n"
-            if s["mileage"]:
-                text += f"🛣 <b>Пробег:</b> {fmt_km(s['mileage'])}\n"
-            if s["details"]:
-                text += f"📋 <b>Примечание:</b> {esc(s['details'][:300])}\n"
+async def show_history(message: Message, user_id: int, page: int = 0) -> None:
+    rows, total, page, last = history_page(user_id, page)
+    if not rows:
+        return await message.answer("История пока пустая. Добавь запись обслуживания или диагностику.",
+                                    reply_markup=main_keyboard())
+    text = f"📚 <b>История автомобилей</b>\nВсего записей: {total} · страница {page+1} из {last+1}\n"
+    buttons = []
+    for i, row in enumerate(rows, page * HISTORY_PAGE_SIZE + 1):
+        icon, kind = ("🔍", "Диагностика") if row["kind"] == "d" else ("🛠", "Обслуживание")
+        title = " ".join((row["title"] or "Без описания").split())
+        date = (row["stamp"] or "")[:16]
+        text += (f"\n{icon} <b>{i}. {kind}</b> · {esc(date)}\n"
+                 f"🚗 {esc(car_label(row))}\n{esc(title[:200])}\n")
+        buttons.append([InlineKeyboardButton(text=f"{icon} {i}. {title[:45]}",
+                        callback_data=f"hist:{row['kind']}:{row['id']}:{page}")])
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"hist:p:{page-1}"))
+    if page < last:
+        nav.append(InlineKeyboardButton(text="Далее →", callback_data=f"hist:p:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    await send_long(message, text + "\nНажми на запись, чтобы увидеть подробности.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
-    await send_long(message, text, reply_markup=main_keyboard())
+
+@router.callback_query(F.data.regexp(r"^hist:p:[0-9]{1,7}$"))
+async def history_turn(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await state.clear()
+    await show_history(callback.message, callback.from_user.id, int(callback.data.split(":")[-1]))
+
+
+@router.callback_query(F.data.regexp(r"^hist:[ds]:[0-9]{1,16}:[0-9]{1,7}$"))
+async def history_open(callback: CallbackQuery, state: FSMContext):
+    _, kind, number, page = callback.data.split(":")
+    row = history_detail(callback.from_user.id, kind, int(number))
+    if not row:
+        return await callback.answer("Запись не найдена", show_alert=True)
+    await callback.answer()
+    await state.clear()
+    text = f"🚗 <b>{esc(car_label(row))}</b>\n"
+    if kind == "d":
+        text += (f"🔍 <b>Диагностика</b> · {esc((row['created_at'] or '')[:16].replace('T',' '))}\n\n"
+                 f"📝 <b>Симптомы</b>\n{esc(row['symptoms']) or 'Без описания'}\n\n"
+                 f"📌 {esc(row['status'])}\n\n"
+                 f"🔎 <b>Результат</b>\n{esc(plain(row['analysis'])) or 'Результата пока нет'}")
+        if row["media_type"]:
+            text += "\n\n📎 Вложение сохранено в записи."
+    else:
+        text += (f"🛠 <b>{esc(row['title'])}</b> · {esc(row['date'])}\n"
+                 f"Пробег: {fmt_km(row['mileage'])}\n\n{esc(row['details']) or 'Без подробностей'}")
+    await send_long(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="← К истории", callback_data=f"hist:p:{page}")]]))
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
 
@@ -931,7 +1014,7 @@ async def dashboard(message, bot):
         f"👥 Пользователей в базе — {users}\n🚗 Машин — {cars}\n⭐ Действующих подписок PRO — {active}\n\n"
         f"💰 Баланс Telegram — {balance}\nПлатежи по журналу — {gross} ⭐\nВозвраты — {refunds} ⭐\n"
         f"После возвратов — {gross-refunds} ⭐\n\n🔍 Записей диагностики — {checks}\n"
-        f"Сегодня по лимитам (UTC)\nТекст {usage.get('text',0)} · Звук {usage.get('sound',0)} · Фото {usage.get('photo',0)}",
+        f"Сегодня по лимитам (UTC)\nТекст {usage.get('text',0)} · Звук {usage.get('sound',0)} · Фото {usage.get('photo',0)}\n\nПерсональные лимиты — /limit",
         reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0")]), protect_content=True)
 
 
@@ -981,6 +1064,30 @@ async def admin_panel(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     await dashboard(message, bot)
     await alert_admin(bot)
+
+
+@router.message(Command("limit"))
+async def admin_limit(message: Message, state: FSMContext):
+    if message.from_user.id != admin_id() or message.chat.id != message.from_user.id:
+        return await message.answer("Доступ закрыт.")
+    await state.clear()
+    parts = (message.text or "").split()
+    if (len(parts) != 3 or not re.fullmatch(r"[1-9][0-9]{0,15}", parts[1])
+            or not re.fullmatch(r"[0-9]{1,3}", parts[2]) or int(parts[2]) > 100):
+        return await message.answer("Настройка персональных лимитов:\n"
+                                    "<code>/limit TELEGRAM_ID 100</code> — по 100 проверок каждого типа.\n"
+                                    "<code>/limit TELEGRAM_ID 0</code> — вернуть обычный тариф.",
+                                    protect_content=True)
+    uid, daily = int(parts[1]), int(parts[2])
+    with db() as conn:
+        if daily:
+            conn.execute("""INSERT INTO personal_limits(uid,daily) VALUES(?,?)
+                         ON CONFLICT(uid) DO UPDATE SET daily=excluded.daily""", (uid, daily))
+        else:
+            conn.execute("DELETE FROM personal_limits WHERE uid=?", (uid,))
+    status = f"По {daily} проверок текста, звука и фото в сутки." if daily else "Обычные лимиты восстановлены."
+    await message.answer(f"✅ Пользователь <code>{uid}</code>\n{status}\nПодписка и история не изменены.",
+                         protect_content=True)
 
 
 @router.callback_query(F.data.startswith("adm:"))
@@ -1181,6 +1288,7 @@ async def reminders(bot):
         try:
             await alert_admin(bot)
             await notify_due(bot)
+            await daily_backup()
         except Exception as exc:
             logger.warning("Проверка ТО (%s)", type(exc).__name__)
         await asyncio.sleep(300)
@@ -1227,6 +1335,29 @@ def used(uid, kind, day):
     return row[0] if row else 0
 
 
+def limits_status(uid):
+    day = datetime.now(timezone.utc).date().isoformat()
+    return [(kind, used(uid, kind, day), allowance(uid, kind))
+            for kind in ("text", "sound", "photo")]
+
+
+@router.message(Command("limits"))
+async def my_limits(message: Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    labels = {"text": "🔍 Текст", "sound": "🎙 Звук", "photo": "📸 Фото"}
+    lines = ["📊 <b>Твои лимиты на сегодня</b>", ""]
+    for kind, consumed, maximum in limits_status(uid):
+        lines.append(f"{labels[kind]} — осталось {max(0, maximum-consumed)} из {maximum}")
+    lines.append(f"🚗 Гараж — {len(cars_for(uid))} из {allowance(uid, 'cars')}")
+    if personal_limit(uid) is not None:
+        lines.append("🎁 Действует персональный лимит.")
+    elif expiry(uid) > time.time():
+        lines.append("⭐ Подписка PRO активна.")
+    lines.append("\nСброс проверок ежедневно в 00:00 UTC. Условия подписки — /terms.")
+    await message.answer("\n".join(lines), reply_markup=main_keyboard())
+
+
 def plain(value):
     return html.unescape(re.sub(r"</?(?:b|i|code)>", "", value or ""))
 
@@ -1255,6 +1386,42 @@ async def backup():
         await asyncio.to_thread(save_backup)
     except Exception as exc:
         logger.error("Ошибка резервной копии платежей (%s)", type(exc).__name__)
+
+
+def save_full_backup():
+    root = DB_PATH.resolve().parent / ".autodoctor_backups"
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    date = datetime.now(timezone.utc).date().isoformat()
+    destination = root / f"snapshot-{date}.db"
+    if destination.exists():
+        return destination
+    temporary = root / f".snapshot-{uuid.uuid4().hex}.db"
+    try:
+        # SQLite's backup API copies a coherent database even while the bot runs.
+        with db() as source:
+            target = sqlite3.connect(temporary)
+            try:
+                source.backup(target)
+                if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise RuntimeError("Backup integrity check failed")
+            finally:
+                target.close()
+        temporary.chmod(0o600)
+        os.replace(temporary, destination)
+        for old in sorted(root.glob("snapshot-????-??-??.db"), reverse=True)[7:]:
+            old.unlink(missing_ok=True)
+        return destination
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+async def daily_backup():
+    try:
+        await asyncio.to_thread(save_full_backup)
+    except Exception as exc:
+        # A storage fault must not interrupt diagnostics or payments.
+        logger.error("Ошибка ежедневной резервной копии (%s)", type(exc).__name__)
 
 
 @router.message(Command("terms", "buy"))
@@ -1436,10 +1603,12 @@ async def cmd_start(message: Message, state: FSMContext):
     if message.from_user.id == admin_id():
         await message.answer("Управление ботом — /admin")
     await message.answer(
-        "Привет! Я <b>АвтоДоктор</b> 🚗\n\n"
-        "Здесь можно вести гараж, записывать обслуживание и сохранять обращения "
-        "по неисправностям. По описанию симптомов я подскажу вероятные причины.\n"
-        "🎙 Звук — измерить частоты записи. 📸 Фото — оценить видимые признаки.\n🔔 Следующее ТО — напоминание по дате или пробегу.",
+        "🚘 <b>АвтоДоктор — твой помощник на дороге</b>\n\n"
+        "Что насторожило в автомобиле? Опиши симптом, отправь звук или снимок — "
+        "получи предварительную оценку возможных причин.\n\n"
+        "🔍 Диагностика по симптомам\n🎙 Измерение звука\n📸 Оценка видимых признаков по фото\n"
+        "🚗 Личный гараж и история ремонта\n🔔 Напоминания о ТО по дате и пробегу\n\n"
+        "Для начала добавь машину в гараж. Остаток проверок — /limits.",
         reply_markup=main_keyboard(),
     )
 
@@ -1461,9 +1630,9 @@ async def help_handler(message: Message, state: FSMContext):
         f"{BTN_ADD} — добавить машину.\n"
         f"{BTN_SERVICE} — записи ремонта и ТО по активной машине.\n"
         f"{BTN_DIAG} — описать проблему и приложить аудио, видео или фото.\n"
-        f"{BTN_HISTORY} — последние записи.\n\n"
+        f"{BTN_HISTORY} — вся история с подробностями.\n\n"
         "🔔 Следующее ТО — установить дату или пробег.\n/export — история выбранного авто.\n"
-        "/cancel — отменить текущее действие.\n"
+        "/limits — остаток проверок на сегодня.\n/cancel — отменить текущее действие.\n"
         "Каждый пользователь видит только свои данные.",
         reply_markup=main_keyboard(),
     )
@@ -1478,15 +1647,17 @@ async def garage(message: Message, state: FSMContext):
 
 
 @router.callback_query(F.data == "car:list")
-async def car_list(callback: CallbackQuery):
+async def car_list(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     await callback.answer()
     await send_garage(callback.message)
 
 
 @router.callback_query(F.data.regexp(r"^car:select:\d+$"))
-async def choose_car(callback: CallbackQuery):
+async def choose_car(callback: CallbackQuery, state: FSMContext):
     car_id = int(callback.data.split(":")[2])
     if set_selected_car(callback.from_user.id, car_id):
+        await state.clear()
         car = get_car(callback.from_user.id, car_id)
         await callback.answer("Автомобиль выбран")
         await callback.message.answer(
@@ -1533,33 +1704,32 @@ async def car_edit_start(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Автомобиль не найден", show_alert=True)
         return
     await state.clear()
+    await state.set_state(EditCar.field)
     await state.update_data(car_id=car_id)
     await callback.answer()
-    await callback.message.answer("Что изменить?", reply_markup=edit_fields_inline())
+    await callback.message.answer("Что изменить?", reply_markup=edit_fields_inline(car_id))
 
 
-@router.callback_query(F.data.regexp(r"^editf:(name|make|model|year|engine|mileage)$"))
+@router.callback_query(F.data.regexp(r"^editf:\d+:(name|make|model|year|engine|mileage)$"))
 async def car_edit_field(callback: CallbackQuery, state: FSMContext):
+    _, car_id, field = callback.data.split(":")
     data = await state.get_data()
-    if not data.get("car_id"):
-        await callback.answer("Сначала выбери автомобиль в гараже.", show_alert=True)
+    if (await state.get_state() != EditCar.field.state or data.get("car_id") != int(car_id)
+            or not get_car(callback.from_user.id, int(car_id))):
+        await callback.answer("Эта кнопка устарела. Открой редактирование в гараже.", show_alert=True)
         return
-    field = callback.data.split(":")[1]
     await state.update_data(field=field)
     await state.set_state(EditCar.value)
     await callback.answer()
     hint = " Чтобы очистить поле, напиши «—»." if field != "name" else ""
     await callback.message.answer(
-        f"Новое значение для «{CAR_FIELDS[field]}»?{hint}",
-        reply_markup=flow_keyboard(),
-    )
-
+        f"Новое значение для «{CAR_FIELDS[field]}»?{hint}", reply_markup=flow_keyboard())
 
 @router.message(EditCar.value, F.text, NOT_MENU)
 async def car_edit_value(message: Message, state: FSMContext):
     data = await state.get_data()
     field, car_id = data.get("field"), data.get("car_id")
-    if field not in CAR_FIELDS or not car_id:
+    if field not in CAR_FIELDS or not car_id or not get_car(message.from_user.id, car_id):
         await state.clear()
         await message.answer("Что-то пошло не так. Начни заново из гаража.", reply_markup=main_keyboard())
         return
@@ -1667,9 +1837,9 @@ async def service_menu(message: Message, state: FSMContext):
     await show_service(message, message.from_user.id)
 
 
-@router.callback_query(F.data == "svc:add")
+@router.callback_query(F.data.regexp(r"^svc:add:\d+$"))
 async def service_add(callback: CallbackQuery, state: FSMContext):
-    car = selected_car(callback.from_user.id)
+    car = get_car(callback.from_user.id, int(callback.data.split(":")[-1]))
     if not car:
         await callback.answer("Сначала добавь автомобиль.", show_alert=True)
         return
@@ -1684,19 +1854,36 @@ async def service_add(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data.regexp(r"^svc:del:\d+$"))
-async def service_delete(callback: CallbackQuery):
-    rec_id = int(callback.data.split(":")[2])
+async def service_delete_ask(callback: CallbackQuery):
+    rec_id = int(callback.data.split(":")[-1])
     with db() as conn:
-        cur = conn.execute(
-            "DELETE FROM service_records WHERE id=? AND user_id=?",
-            (rec_id, callback.from_user.id),
-        )
+        row = conn.execute("SELECT title FROM service_records WHERE id=? AND user_id=?",
+                           (rec_id, callback.from_user.id)).fetchone()
+    if not row:
+        return await callback.answer("Запись не найдена", show_alert=True)
+    await callback.answer()
+    await callback.message.answer(f"Удалить запись «{esc(row['title'])}»? Это нельзя отменить.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да, удалить", callback_data=f"svc:delok:{rec_id}"),
+            InlineKeyboardButton(text="Отмена", callback_data="svc:cancel")]]))
+
+
+@router.callback_query(F.data == "svc:cancel")
+async def service_delete_cancel(callback: CallbackQuery):
+    await callback.answer("Отменено")
+
+
+@router.callback_query(F.data.regexp(r"^svc:delok:\d+$"))
+async def service_delete(callback: CallbackQuery):
+    rec_id = int(callback.data.split(":")[-1])
+    with db() as conn:
+        cur = conn.execute("DELETE FROM service_records WHERE id=? AND user_id=?",
+                           (rec_id, callback.from_user.id))
     if cur.rowcount:
         await callback.answer("Запись удалена")
         await show_service(callback.message, callback.from_user.id)
     else:
         await callback.answer("Запись не найдена", show_alert=True)
-
 
 @router.message(Service.title, F.text, NOT_MENU)
 async def service_title(message: Message, state: FSMContext):
@@ -1767,7 +1954,7 @@ async def quick_media(message: Message, state: FSMContext):
               if photo else "Пришли 5–20 секунд звука на стоянке без музыки и речи. "
               "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, но по ним одним нельзя определить поломку.")
     await message.answer(f"🚗 <b>{esc(car_label(car))}</b>\n{prompt}\nДо 20 МБ. Можно добавить подпись. "
-                         "Файл останется в истории. Описание и параметры авто обрабатываются внешним сервисом.",
+                         "Успешное обращение сохранится в истории. Описание и параметры авто обрабатываются внешним сервисом.",
                          reply_markup=flow_keyboard())
 
 
@@ -1794,10 +1981,10 @@ async def diagnosis_symptoms(message: Message, state: FSMContext):
     if len(text) < 5:
         await message.answer("Опиши проблему подробнее, хотя бы несколькими словами.")
         return
-    for pattern, title in CRITICAL_RULES:
-        if re.search(pattern, text.lower()):
-            await message.answer("🚨 " + title + ". Остановись в безопасном месте и обратись за помощью.")
-            break
+    warnings = critical_warnings(text)
+    if warnings:
+        await message.answer("🚨 " + ", ".join(warnings) +
+                             ". Остановись в безопасном месте и обратись за помощью.")
     await state.update_data(symptoms=text)
     await state.set_state(Diagnosis.media)
     await message.answer(
@@ -1824,15 +2011,22 @@ async def diagnosis_media(message: Message, state: FSMContext, bot: Bot):
 
 @router.message(Diagnosis.media, F.text, NOT_MENU)
 async def diagnosis_invalid(message: Message):
-    await message.answer("Отправь аудио, голосовое, видео, фото или напиши «Пропустить».")
+    await message.answer("Отправь аудио, голосовое, видео или фото. "
+                         "Дополнительные симптомы можно написать в подписи. Отмена — /cancel.")
 
 
 # ──────────────────────────── Хендлеры: история и запасные ────────────────────────────
 
+@router.message(Command("history"))
 @router.message(F.text == BTN_HISTORY)
 async def history(message: Message, state: FSMContext):
     await state.clear()
     await show_history(message, message.from_user.id)
+
+
+@router.callback_query()
+async def stale_button(callback: CallbackQuery):
+    await callback.answer("Кнопка устарела. Открой нужный раздел заново.", show_alert=True)
 
 
 @router.message(F.chat.type == "private")
@@ -1867,7 +2061,8 @@ async def main():
     if not token:
         raise RuntimeError("Не найден BOT_TOKEN. Добавь его в GitHub Codespaces Secrets.")
     init_db()
-    save_backup()
+    await backup()
+    await daily_backup()
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp.pre_checkout_query.register(checkout)
@@ -1875,6 +2070,8 @@ async def main():
 
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="limits", description="Остаток проверок на сегодня"),
+        BotCommand(command="history", description="История автомобилей"),
         BotCommand(command="buy", description="PRO и условия подписки"),
         BotCommand(command="stoppro", description="Отключить продление PRO"),
         BotCommand(command="paysupport", description="Помощь по оплате и возвратам"),
