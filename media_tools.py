@@ -3,18 +3,19 @@ import base64
 import io
 import os
 import subprocess
-import numpy as np
-from PIL import Image, ImageOps
 
 RATE = 16000
 SECONDS = 20
 
 
 def preview(path):
+    from PIL import Image, ImageOps
     with Image.open(path, formats=("JPEG", "PNG", "WEBP")) as img:
         max_pixels = 8_000_000 if os.getenv("AUTODOCTOR_MAX_IMAGE_PIXELS") == "8000000" else 16_000_000
         if img.width * img.height > max_pixels or min(img.size) < 80:
             raise ValueError("image size")
+        if img.format == "JPEG":
+            img.draft("RGB", (1280, 1280))
         img.thumbnail((1280, 1280))
         out = io.BytesIO()
         ImageOps.exif_transpose(img).convert("RGB").save(out, "JPEG", quality=85)
@@ -31,12 +32,14 @@ def sound(path):
             "-f", "s16le", "pipe:1"
         ], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=18, check=True).stdout
-    return measure(np.frombuffer(pcm, dtype="<i2").astype(float) / 32768)
+    import numpy as np
+    return measure(np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768)
 
 
 def measure(samples):
     """Report observable acoustic features; never infer a failed part from a sound frequency."""
-    samples = np.asarray(samples,dtype=float).reshape(-1)[:RATE*SECONDS]
+    import numpy as np
+    samples = np.asarray(samples,dtype=np.float32).reshape(-1)[:RATE*SECONDS]
     if len(samples) < RATE * 2:
         return "Слишком короткая запись. Нужно от 2 секунд."
     if not np.all(np.isfinite(samples)):
