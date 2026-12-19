@@ -59,7 +59,7 @@ class LocalTests(unittest.TestCase):
             p=Path(tmp)/"test.db"
             with sqlite3.connect(p) as c:
                 init_vehicle_knowledge(c);init_vehicle_knowledge(c)
-                self.assertEqual(c.execute("select count(*) from vehicle_issues where evidence_type='manual'").fetchone()[0],8)
+                self.assertEqual(c.execute("select count(*) from vehicle_issues where evidence_type='manual'").fetchone()[0],52)
             car={"make":"LADA","model":"ВАЗ-2114","year":"2009","engine":""}
             results=find_vehicle_issues(p,car,"Не заводится")
             self.assertEqual([x["component"] for x in results],["Запуск"])
