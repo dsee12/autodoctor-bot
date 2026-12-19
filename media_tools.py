@@ -36,6 +36,14 @@ def sound(path):
     return measure(np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768)
 
 
+class SoundResult(str):
+    """String-compatible result plus a small structured numeric feature vector."""
+    def __new__(cls,text,features):
+        value=super().__new__(cls,text)
+        value.features=features
+        return value
+
+
 def measure(samples):
     """Report observable acoustic features; never infer a failed part from a sound frequency."""
     import numpy as np
@@ -65,10 +73,53 @@ def measure(samples):
     low,high = np.percentile(levels,[10,90])
     if high > max(low,.003)*4:
         summary += "Уровень звука заметно меняется. "
-    if spectrum.sum() < 1e-6 or spectrum[peak] < spectrum.sum()*.08:
-        return summary + "Устойчивого выраженного тона не выделено. Источник звука по спектру определить нельзя."
-    stable = np.mean(abs(power.argmax(axis=1)-peak)<=2)
-    if stable < .55:
-        return summary + "Основная частота меняется. Источник звука по спектру определить нельзя."
-    kind = "Высокий устойчивый тон" if peak >= 100 else "Устойчивый тон"
-    return summary + f"{kind} около {peak*10} Гц. Источник звука по частоте определить нельзя."
+    if not np.isfinite(total) or total < 1e-10:
+        return "Не удалось выделить полезный спектр."
+    stable = float(np.mean(abs(power.argmax(axis=1)-peak)<=2))
+    peak_fraction=float(spectrum[peak]/max(spectrum.sum(),1e-12))
+    ratios=[float(b/total*100) for b in bands]
+    positive=spectrum[4:]+1e-12
+    flatness=float(np.exp(np.mean(np.log(positive)))/np.mean(positive))
+    # Count distinct, abrupt amplitude rises relative to the surrounding recording
+    # at 100 Hz resolution, not "knocks" or any diagnostic label.
+    chunks=samples[:len(samples)//160*160].reshape(-1,160)
+    envelope=np.sqrt(np.mean(chunks**2,axis=1))
+    med=float(np.median(envelope)); floor=max(med,.003)
+    jumps=np.where((envelope[1:]>floor*3)&(envelope[1:]>envelope[:-1]*2))[0]+1
+    events=[] 
+    for j in jumps:
+        if not events or j-events[-1]>=10:
+            events.append(j)
+    # Repeating amplitude modulation only when normalized autocorrelation
+    # exhibits a clear peak in the observable 1–20 Hz interval.
+    modulation=0.
+    z=envelope-np.mean(envelope)
+    energy=float(np.dot(z,z))
+    if len(z)>=300 and energy>1e-7 and np.std(envelope)>max(.002,med*.08):
+        corr=np.correlate(z,z,mode="full")[len(z)-1:]/energy
+        candidates=[lag for lag in range(5,min(101,len(corr)-1))
+                    if corr[lag]>=.45 and corr[lag]>=corr[lag-1] and corr[lag]>corr[lag+1]]
+        if candidates:
+            # First peak close to strongest reduces octave/submultiple ambiguity.
+            best=max(float(corr[lag]) for lag in candidates)
+            lag=next(lag for lag in candidates if corr[lag]>=best*.9)
+            modulation=round(100/lag,2)
+    if peak_fraction<.08:
+        summary+="Устойчивого выраженного тона не выделено. "
+        stable=0.
+    elif stable<.55:
+        summary+="Основная частота меняется. "
+    else:
+        kind="Высокий устойчивый тон" if peak>=100 else "Устойчивый тон"
+        summary+=f"{kind} около {peak*10} Гц. "
+    summary+=f"Энергия спектра: низкие {ratios[0]:.0f}%, средние {ratios[1]:.0f}%, высокие {ratios[2]:.0f}%. "
+    if events:
+        summary+=f"Резких всплесков громкости: {len(events)}. "
+    if modulation:
+        summary+=f"Повторение изменения уровня: примерно {modulation:g} Гц. "
+    summary+="Источник звука по частоте определить нельзя."
+    features={"version":2,"duration":len(frames)/10,"low":ratios[0],"mid":ratios[1],"high":ratios[2],
+              "peak":float(peak*10),"stability":stable,"flatness":max(0.,min(1.,flatness)),
+              "modulation":modulation,"transient_rate":len(events)/(len(chunks)/100),
+              "relative_level_db":float(20*np.log10(max(1e-5,np.sqrt(np.mean(samples**2)))))}
+    return SoundResult(summary,features)

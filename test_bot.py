@@ -319,7 +319,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🚨", m.analyze_symptoms("Педаль тормоза провалилась"))
 
     def test_menu(self):
-        self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS - {m.BTN_CANCEL, "⭐ Плюс"})
+        with patch.object(m,"MINIAPP_READY",False):
+            self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS - {m.BTN_CANCEL, "⭐ Плюс",m.BTN_APP})
+        with patch.object(m,"MINIAPP_READY",True):
+            self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS - {m.BTN_CANCEL, "⭐ Плюс"})
 
     def test_paginated_history_and_ownership(self):
         with m.db() as conn:
