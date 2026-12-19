@@ -1,0 +1,30 @@
+# Applying this Blueprint creates a paid service. Review pricing and approve first.
+services:
+  - type: worker
+    name: autodoctor-24-7
+    runtime: python
+    repo: https://github.com/dsee12/autodoctor-bot
+    branch: deploy-render-24-7
+    plan: 0.5c-512mb
+    region: frankfurt
+    numInstances: 1
+    autoDeployTrigger: "off"
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: bash render-start.sh
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.12"
+      - key: BOT_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: PLUS_STARS
+        value: "99"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+    disk:
+      name: autodoctor-data
+      mountPath: /var/data
+      sizeGB: 1
