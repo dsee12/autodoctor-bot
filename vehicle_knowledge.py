@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 from diagnostic_flow import identity, BRANDS
+from vehicle_bulletins import seed_scoped, scoped_match
 from vehicle_reference import MANUAL_ROWS as EXTRA_MANUAL_ROWS, MANUAL_PATTERNS as EXTRA_MANUAL_PATTERNS
 
 
@@ -49,6 +50,7 @@ def init_vehicle_knowledge(conn: sqlite3.Connection) -> None:
            ON vehicle_issues(make, model, year_from, year_to, status)"""
     )
     seed_manual_guidance(conn)
+    seed_scoped(conn)
 
 
 # Curated troubleshooting paths, not frequency claims or confirmed defects.
@@ -170,6 +172,13 @@ def find_vehicle_issues(
                 continue
             if item["year_to"] is not None and year > item["year_to"]:
                 continue
+        # Conditional service references must meet all explicit conditions.
+        # Do not let them fall back to broad token overlap on a missing code.
+        if item["confidence"]=="conditional":
+            if scoped_match(item,car,symptoms):
+                item["_score"]=25
+                rows.append(item)
+            continue
         if item["engine"] and (not engine or _norm(item["engine"]) != engine):
             continue
         if item["transmission"] and (not transmission or _norm(item["transmission"]) != transmission):
@@ -215,9 +224,10 @@ def format_vehicle_issues(issues: list[dict]) -> str:
             years = f"; годы: {item.get('year_from') or 'не указано'}–{item.get('year_to') or 'не указано'}"
         parts.append(
             f"- {item['make']} {item['model']}{years}; рынок: {item.get('market') or 'не указан'}; "
+            f"двигатель: {item.get('engine') or 'не ограничен в записи'}; коробка: {item.get('transmission') or 'не ограничена в записи'}; "
             f"узел: {item['component']}. Сведения: {item['known_issue']}. "
             f"Признаки: {item['symptoms']}. Возможные причины: {item.get('likely_causes') or 'не указаны'}. "
             f"Проверки: {item.get('checks') or 'не указаны'}. "
-            f"уровень подтверждения: {item['confidence']}; сверить поколение, рынок и комплектацию."
+            f"уровень подтверждения: {item['confidence']}; сверить поколение, рынок, модельный год, VIN и комплектацию; совпадение не доказывает применимость."
         )
     return "\n".join(parts)
