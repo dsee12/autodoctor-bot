@@ -1965,7 +1965,8 @@ async def ticket(message: Message, state: FSMContext):
     await backup()
     logger.warning("Новое обращение по оплате №%d. Для просмотра python support.py", number)
     await message.answer(f"Обращение №{number} зарегистрировано. Ответ придёт сюда.", reply_markup=main_keyboard())
-    await alert_admin(message.bot)
+    if admin_id() or support_ids():
+        await alert_admin(message.bot)
 
 
 @router.message(Command("export"))
