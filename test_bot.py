@@ -256,6 +256,159 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     def test_menu(self):
         self.assertEqual({b.text for row in m.main_keyboard().keyboard for b in row}, m.MENU_BUTTONS - {m.BTN_CANCEL, "⭐ Плюс"})
 
+    def test_paginated_history_and_ownership(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO cars(user_id,name,created_at) VALUES(2,'Private','now')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(2,2,'Hidden','2099-01-01')")
+            for i in range(7):
+                conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,?,?)",
+                             (f"ТО {i}",f"2025-01-{i+1:02}"))
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at,analysis) VALUES(1,1,'Шум','2026-01-01','полный результат')")
+        rows1, total, page, last = m.history_page(1)
+        rows2, _, page2, _ = m.history_page(1,1)
+        self.assertEqual((total,page,last,page2),(8,0,1,1))
+        self.assertEqual(len(rows1)+len(rows2),8)
+        self.assertEqual(rows1[0]["kind"],"d")
+        self.assertEqual(m.history_detail(1,"d",rows1[0]["id"])["analysis"],"полный результат")
+        self.assertIsNone(m.history_detail(1,"s",1))
+        self.assertIsNone(m.history_detail(2,"d",rows1[0]["id"]))
+        self.assertEqual(m.history_page(1,100)[2],1)
+
+    @patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"12", "PLUS_STARS":"99"})
+    async def test_admin_personal_allowance(self):
+        self.msg.text="/limit 2 100"
+        await m.admin_limit(self.msg,AsyncMock())
+        self.assertIsNone(m.personal_limit(2))
+        self.msg.chat.id=self.msg.from_user.id=12
+        await m.admin_limit(self.msg,AsyncMock())
+        self.assertEqual([m.allowance(2,k) for k in m.LIMITS],[100,100,100,1])
+        self.assertEqual(m.expiry(2),0)
+        self.msg.text="/limit 2 101"
+        await m.admin_limit(self.msg,AsyncMock())
+        self.assertEqual(m.personal_limit(2),100)
+        self.msg.text="/limit 2 0"
+        await m.admin_limit(self.msg,AsyncMock())
+        self.assertIsNone(m.personal_limit(2))
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99"})
+    async def test_limits_view(self):
+        day=datetime.now(timezone.utc).date().isoformat()
+        with m.db() as conn:
+            conn.execute("INSERT INTO daily_usage VALUES(?,?,?,?)",(1,"text",day,2))
+        await m.my_limits(self.msg,AsyncMock())
+        text=self.msg.answer.await_args.args[0]
+        self.assertIn("осталось 1 из 3",text)
+        self.assertIn("Гараж — 1 из 1",text)
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99"})
+    async def test_warning_even_with_exhausted_quota(self):
+        day=datetime.now(timezone.utc).date().isoformat()
+        with m.db() as conn:
+            conn.execute("INSERT INTO daily_usage VALUES(?,?,?,?)",(1,"text",day,3))
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"symptoms":"Педаль тормоза\nпровалилась"}
+        self.msg.caption=None
+        with patch.object(m,"extract_media",return_value=None):
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+        self.assertIn("🚨",self.msg.answer.await_args_list[0].args[0])
+        self.assertIn("лимит",self.msg.answer.await_args.args[0])
+        self.assertEqual(m.used(1,"text",day),3)
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_invalid_audio_leaves_no_files_or_usage(self):
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1}
+        self.msg.caption="Непонятный шум"
+        bot=AsyncMock()
+        async def download(file_id,destination):
+            destination.write_bytes(b"bad")
+        bot.download.side_effect=download
+        media_dir=self.root/"media"; media_dir.mkdir()
+        with patch.object(m,"MEDIA_DIR",media_dir), patch.object(m,"extract_media",return_value=("id","voice",".ogg",3)), patch.object(m,"sound",return_value="Слишком короткая запись."):
+            await m.save_diagnosis(self.msg,state,bot)
+        self.assertEqual(list(media_dir.iterdir()),[])
+        self.assertEqual(m.used(1,"sound",datetime.now(timezone.utc).date().isoformat()),0)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM diagnostics").fetchone()[0],0)
+        self.assertIn("Лимит не списан",self.msg.answer.await_args.args[0])
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_photo_api_unavailable_does_not_consume_quota(self):
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"photo_ok":True}
+        self.msg.caption="Фото детали"
+        bot=AsyncMock()
+        async def download(file_id,destination):
+            destination.write_bytes(b"fake")
+        bot.download.side_effect=download
+        media_dir=self.root/"media"; media_dir.mkdir()
+        with patch.object(m,"MEDIA_DIR",media_dir), patch.object(m,"extract_media",return_value=("id","photo",".jpg",4)), patch.object(m,"preview",return_value="data:image/jpeg;base64,abc"):
+            await m.save_diagnosis(self.msg,state,bot)
+        self.assertEqual(list(media_dir.iterdir()),[])
+        self.assertEqual(m.used(1,"photo",datetime.now(timezone.utc).date().isoformat()),0)
+        self.assertIn("недоступно",self.msg.answer.await_args.args[0])
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_valid_audio_combines_caption_and_symptoms(self):
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"symptoms":"Шум на холостых"}
+        self.msg.caption="При прогреве исчезает"
+        bot=AsyncMock()
+        async def download(file_id,destination):
+            destination.write_bytes(b"audio")
+        bot.download.side_effect=download
+        media_dir=self.root/"media"; media_dir.mkdir()
+        with patch.object(m,"MEDIA_DIR",media_dir), patch.object(m,"extract_media",return_value=("id","voice",".ogg",5)), patch.object(m,"sound",return_value="Измерено 5.0 с. Устойчивый тон."):
+            await m.save_diagnosis(self.msg,state,bot)
+        self.assertEqual(len(list(media_dir.iterdir())),1)
+        with m.db() as conn:
+            row=conn.execute("SELECT symptoms,analysis FROM diagnostics").fetchone()
+        self.assertIn("Шум на холостых",row["symptoms"])
+        self.assertIn("При прогреве исчезает",row["symptoms"])
+        self.assertIn("Измерено",row["analysis"])
+        self.assertEqual(m.used(1,"sound",datetime.now(timezone.utc).date().isoformat()),1)
+
+    def test_full_snapshot_contains_private_data(self):
+        import sqlite3
+        with m.db() as conn:
+            conn.execute("INSERT INTO personal_limits VALUES(1,100)")
+        snapshot=m.save_full_backup()
+        self.assertTrue(snapshot.is_file())
+        conn=sqlite3.connect(snapshot)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+            self.assertEqual(conn.execute("SELECT daily FROM personal_limits WHERE uid=1").fetchone()[0],100)
+        finally:
+            conn.close()
+        self.assertEqual(snapshot.stat().st_mode & 0o777,0o600)
+        self.assertEqual(m.save_full_backup(),snapshot)
+
+    async def test_long_unicode_messages(self):
+        text="<b>Длинный результат</b>\n"+"🚗"*3700
+        await m.send_long(self.msg,text)
+        self.assertGreater(self.msg.answer.await_count,1)
+        for call in self.msg.answer.await_args_list:
+            self.assertLessEqual(len(call.args[0].encode("utf-16-le"))//2,3600)
+            self.assertIsNone(call.kwargs["parse_mode"])
+            self.assertNotIn("<b>",call.args[0])
+
+    async def test_service_delete_requires_confirmation(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,'Масло','today')")
+        callback=SimpleNamespace(data="svc:del:1",from_user=self.msg.from_user,message=self.msg,answer=AsyncMock())
+        await m.service_delete_ask(callback)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM service_records").fetchone()[0],1)
+        callback.data="svc:delok:1"
+        callback.from_user.id=2
+        await m.service_delete(callback)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM service_records").fetchone()[0],1)
+        callback.from_user.id=1
+        await m.service_delete(callback)
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM service_records").fetchone()[0],0)
+
 
 if __name__ == "__main__":
     unittest.main()
