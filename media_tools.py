@@ -70,6 +70,13 @@ def measure(samples):
     if total > 0 and max(bands)/total >= .55:
         summary += "Преобладает диапазон " + band_names[int(np.argmax(bands))] + ". "
     levels = np.sqrt(np.mean(frames**2,axis=1))
+    # A short loud fragment in an otherwise quiet recording isn't sufficient
+    # for representative measurements; no diagnosis/quota for unusable audio.
+    active=levels>=max(.003,float(np.percentile(levels,90))*.05)
+    if np.count_nonzero(active)<20:
+        return "Полезного звука меньше двух секунд. Пришли уже имеющуюся более длинную запись."
+    if np.mean(active)<.35:
+        return "Большая часть записи слишком тихая для устойчивой оценки. Пришли уже имеющуюся запись с более отчётливым звуком."
     low,high = np.percentile(levels,[10,90])
     if high > max(low,.003)*4:
         summary += "Уровень звука заметно меняется. "
@@ -117,7 +124,25 @@ def measure(samples):
         summary+=f"Резких всплесков громкости: {len(events)}. "
     if modulation:
         summary+=f"Повторение изменения уровня: примерно {modulation:g} Гц. "
-    summary+="Источник звука по частоте определить нельзя."
+    # Track prominent tones over time only in frames with a resolved peak.
+    # This is not engine RPM and cannot label a source or a failed component.
+    dominant=np.argmax(power,axis=1)
+    prominence=np.max(power,axis=1)/np.maximum(power.sum(axis=1),1e-12)
+    good=active & (prominence>=.20)
+    if np.count_nonzero(good)>=max(20,len(frames)*.5):
+        usable=dominant[good]*10
+        lower,upper=np.percentile(usable,[10,90])
+        if upper-lower>=max(100,lower*.30):
+            summary+=f"Выраженный тон менялся примерно от {lower:.0f} до {upper:.0f} Гц (10–90-й процентили). "
+    # Check for periodically spaced prominent peaks, rather than naming a part.
+    if len(events)>=4:
+        intervals=np.diff(events)/100
+        med_interval=float(np.median(intervals))
+        if med_interval>=.1 and np.median(abs(intervals-med_interval))/med_interval<=.12 and np.mean(abs(intervals-med_interval)<=med_interval*.25)>=.8:
+            summary+=f"Всплески повторялись с интервалом примерно {med_interval:.2f} с. "
+    if flatness>.45:
+        summary+="Спектр широкополосный; выраженный тон может быть скрыт фоновым шумом. "
+    summary+="Это признаки записи, не обороты двигателя и не распознавание детали. Источник звука по частоте определить нельзя."
     features={"version":2,"duration":len(frames)/10,"low":ratios[0],"mid":ratios[1],"high":ratios[2],
               "peak":float(peak*10),"stability":stable,"flatness":max(0.,min(1.,flatness)),
               "modulation":modulation,"transient_rate":len(events)/(len(chunks)/100),
