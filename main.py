@@ -1110,27 +1110,68 @@ def admin_keys(*rows):
 
 
 HOME = [("📊 Сводка", "home"), ("📩 Открытые", "open:0")]
+SUPPORT_HOME = [("📩 Открытые", "open:0"), ("🗂 Отвеченные", "done:0")]
 ALERT_LOCK = asyncio.Lock()
+TICKET_REPLY_LOCK = asyncio.Lock()
+
+
+def private_uid(message, sender=None):
+    sender = sender if sender is not None else getattr(message, "from_user", None)
+    chat = getattr(message, "chat", None)
+    if sender and chat and chat.id == sender.id and getattr(chat, "type", "private") == "private":
+        return sender.id
+    return None
+
+
+def support_ids():
+    with db() as conn:
+        return {r[0] for r in conn.execute("SELECT uid FROM support_staff WHERE enabled=1")}
+
+
+def can_support(uid):
+    return bool(uid and (uid == admin_id() or uid in support_ids()))
+
+
+def support_navigation(uid):
+    return HOME if uid == admin_id() else SUPPORT_HOME
+
+
+async def support_home(message, bot, uid):
+    if uid == admin_id():
+        return await dashboard(message, bot)
+    if not can_support(uid):
+        return await message.answer("Доступ закрыт.")
+    with db() as conn:
+        opened, closed = conn.execute("""SELECT COUNT(CASE WHEN reply IS NULL THEN 1 END),
+            COUNT(CASE WHEN reply IS NOT NULL THEN 1 END) FROM tickets""").fetchone()
+    await message.answer(f"📩 <b>АвтоДоктор · поддержка</b>\n\nОткрыто: {opened} · отвечено: {closed}",
+                         reply_markup=admin_keys(SUPPORT_HOME), protect_content=True)
 
 
 async def alert_admin(bot):
     async with ALERT_LOCK:
+        recipients = support_ids()
         owner = admin_id()
-        if not owner:
-            return
-        with db() as conn:
-            rows = conn.execute("""SELECT id FROM tickets WHERE reply IS NULL AND id NOT IN
-                (SELECT ticket FROM admin_alerts WHERE owner=?) ORDER BY id LIMIT 10""", (owner,)).fetchall()
-        for row in rows:
-            number = row[0]
-            try:
-                await bot.send_message(owner, f"📩 Новое обращение №{number}",
-                    reply_markup=admin_keys([(f"Открыть №{number}", f"view:{number}")]), protect_content=True)
-            except Exception as exc:
-                logger.warning("Уведомление администратору (%s)", type(exc).__name__)
-                break
+        if owner:
+            recipients.add(owner)
+        for recipient in sorted(recipients):
+            if not can_support(recipient):
+                continue
             with db() as conn:
-                conn.execute("INSERT OR IGNORE INTO admin_alerts VALUES(?,?)", (number,owner))
+                rows = conn.execute("""SELECT id FROM tickets WHERE reply IS NULL AND id NOT IN
+                    (SELECT ticket FROM admin_alerts WHERE owner=?) ORDER BY id LIMIT 10""", (recipient,)).fetchall()
+            for row in rows:
+                if not can_support(recipient):
+                    break
+                number = row[0]
+                try:
+                    await bot.send_message(recipient, f"📩 Новое обращение №{number}",
+                        reply_markup=admin_keys([(f"Открыть №{number}", f"view:{number}")]), protect_content=True)
+                except Exception as exc:
+                    logger.warning("Уведомление поддержке (%s)", type(exc).__name__)
+                    break
+                with db() as conn:
+                    conn.execute("INSERT OR IGNORE INTO admin_alerts VALUES(?,?)", (number,recipient))
 
 
 async def dashboard(message, bot):
@@ -1165,7 +1206,7 @@ def get_ticket(number):
         return conn.execute("SELECT * FROM tickets WHERE id=?", (number,)).fetchone()
 
 
-async def inbox(message, kind, page):
+async def inbox(message, kind, page, actor):
     closed = kind == "done"
     with db() as conn:
         rows = conn.execute("""SELECT id, created FROM tickets WHERE (reply IS NOT NULL)=?
@@ -1180,7 +1221,7 @@ async def inbox(message, kind, page):
         buttons.append(nav)
     title = "🗂 Отвеченные" if closed else "📩 Открытые"
     await message.answer(title + (" · нет обращений" if not rows else f" · стр. {page+1}"),
-                         reply_markup=admin_keys(*buttons, HOME), protect_content=True)
+                         reply_markup=admin_keys(*buttons, support_navigation(actor)), protect_content=True)
 
 
 class Operator(StatesGroup):
@@ -1192,20 +1233,57 @@ class Operator(StatesGroup):
 async def my_id(message: Message, state: FSMContext):
     await state.clear()
     bind_owner(message)
-    if admin_id() == message.from_user.id:
+    uid = private_uid(message)
+    if uid and uid == admin_id():
         await message.answer("✅ Доступ к управлению активен. Открой /admin.")
+    elif can_support(uid):
+        await message.answer("✅ Доступ к обращениям активен. Открой /admin.")
     await message.answer(f"Твой Telegram ID\n<code>{message.from_user.id}</code>\nНажми на номер, чтобы скопировать.",
                          protect_content=True)
 
 
 @router.message(Command("admin"))
 async def admin_panel(message: Message, state: FSMContext, bot: Bot):
+    uid = private_uid(message)
+    if not uid:
+        return await message.answer("Доступ закрыт.")
     bind_owner(message)
-    if message.from_user.id != admin_id():
+    if not can_support(uid):
         return await message.answer("Доступ закрыт.")
     await state.clear()
-    await dashboard(message, bot)
-    await alert_admin(bot)
+    await support_home(message, bot, uid)
+    if uid == admin_id():
+        await alert_admin(bot)
+
+
+@router.message(Command("supportgrant", "supportrevoke", "supportstaff"))
+async def manage_support(message: Message, state: FSMContext):
+    uid = private_uid(message)
+    if not uid or uid != admin_id():
+        return await message.answer("Доступ закрыт.")
+    await state.clear()
+    parts = (message.text or "").split()
+    command = parts[0].split("@")[0].lower() if parts else ""
+    if command == "/supportstaff" and len(parts) == 1:
+        staff = sorted(support_ids() - {uid})
+        return await message.answer("Операторы поддержки:\n" + ("\n".join(f"<code>{i}</code>" for i in staff) or "Нет"),
+                                    protect_content=True)
+    if (command not in ("/supportgrant", "/supportrevoke") or len(parts) != 2 or
+            not re.fullmatch(r"[1-9][0-9]{0,15}", parts[1])):
+        return await message.answer("Команды владельца:\n<code>/supportgrant TELEGRAM_ID</code>\n"
+                                    "<code>/supportrevoke TELEGRAM_ID</code>\n<code>/supportstaff</code>",
+                                    protect_content=True)
+    target = int(parts[1])
+    if target == uid:
+        return await message.answer("Права владельца не меняются.")
+    enabled = command == "/supportgrant"
+    async with TICKET_REPLY_LOCK:
+        with db() as conn:
+            conn.execute("""INSERT INTO support_staff(uid,enabled) VALUES(?,?)
+                         ON CONFLICT(uid) DO UPDATE SET enabled=excluded.enabled""", (target,int(enabled)))
+    await message.answer(f"✅ Оператор <code>{target}</code>: " +
+                         ("доступ только к обращениям открыт." if enabled else "доступ отозван."),
+                         protect_content=True)
 
 
 @router.message(Command("limit"))
@@ -1234,38 +1312,47 @@ async def admin_limit(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("adm:"))
 async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    owner = admin_id()
-    if not owner or callback.from_user.id != owner or callback.message.chat.id != owner:
+    actor = private_uid(callback.message, callback.from_user)
+    if not can_support(actor):
         return await callback.answer("Доступ закрыт.", show_alert=True)
     await callback.answer()
     msg = callback.message
+    if not can_support(actor):
+        return await msg.answer("Доступ закрыт.")
+    navigation = support_navigation(actor)
     action, _, val = callback.data[4:].partition(":")
     if action == "send":
-        draft = await state.get_data()
-        if await state.get_state()!=Operator.confirm.state or draft.get("nonce")!=val:
-            return await msg.answer("Это подтверждение устарело. Открой /admin.")
-        row = get_ticket(draft["number"])
-        if not row or row["reply"] is not None:
+        async with TICKET_REPLY_LOCK:
+            if not can_support(actor):
+                await state.clear()
+                return await msg.answer("Доступ закрыт.")
+            draft = await state.get_data()
+            if await state.get_state()!=Operator.confirm.state or draft.get("nonce")!=val:
+                return await msg.answer("Это подтверждение устарело. Открой /admin.")
+            row = get_ticket(draft["number"])
+            if not row or row["reply"] is not None:
+                await state.clear()
+                return await msg.answer("Обращение уже закрыто.", reply_markup=admin_keys(navigation))
+            try:
+                await bot.send_message(row["uid"], f"💬 Поддержка · №{row['id']}\n{draft['body']}",
+                                       parse_mode=None, disable_web_page_preview=True)
+            except Exception:
+                return await msg.answer("Ответ не доставлен. Обращение осталось открытым.")
+            with db() as conn:
+                conn.execute("UPDATE tickets SET reply=? WHERE id=? AND reply IS NULL", (draft["body"],row["id"]))
             await state.clear()
-            return await msg.answer("Обращение уже закрыто.", reply_markup=admin_keys(HOME))
-        try:
-            await bot.send_message(row["uid"], f"💬 Поддержка · №{row['id']}\n{draft['body']}",
-                                   parse_mode=None, disable_web_page_preview=True)
-        except Exception:
-            return await msg.answer("Ответ не доставлен. Обращение осталось открытым.")
-        with db() as conn:
-            conn.execute("UPDATE tickets SET reply=? WHERE id=? AND reply IS NULL", (draft["body"],row["id"]))
-        await state.clear()
-        await backup()
-        return await msg.answer("✅ Ответ отправлен. Обращение закрыто.", reply_markup=admin_keys(HOME))
+            await backup()
+            return await msg.answer("✅ Ответ отправлен. Обращение закрыто.", reply_markup=admin_keys(navigation))
     await state.clear()
     if action == "home":
-        return await dashboard(msg, bot)
+        return await support_home(msg, bot, actor)
     if not re.fullmatch(r"[0-9]{1,12}",val):
         return
     number = int(val)
     if action in ("open","done"):
-        return await inbox(msg,action,number)
+        return await inbox(msg,action,number,actor)
+    if action not in ("view", "reply"):
+        return
     row = get_ticket(number)
     if not row:
         return await msg.answer("Обращение не найдено.")
@@ -1274,7 +1361,7 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         await state.update_data(number=number)
         return await msg.answer(f"Напиши ответ на №{number}. Перед отправкой покажу его тебе. Отмена — /cancel.")
     text = f"📩 №{number} · {row['created'][:16]}\n\n{row['body']}"
-    keys = [HOME]
+    keys = [navigation]
     if row["reply"] is None:
         keys.insert(0,[("💬 Ответить",f"reply:{number}")])
     await msg.answer(text, parse_mode=None, disable_web_page_preview=True,
@@ -1285,8 +1372,9 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
 
 @router.message(Operator.draft, F.text, NOT_MENU)
 async def reply_draft(message: Message, state: FSMContext):
-    if message.from_user.id != admin_id():
-        return await state.clear()
+    if not can_support(private_uid(message)):
+        await state.clear()
+        return await message.answer("Доступ закрыт.")
     if not 1 <= len(message.text.strip()) <= 3000:
         return await message.answer("Ответ должен содержать от 1 до 3000 символов.")
     number = (await state.get_data())["number"]
@@ -1340,11 +1428,19 @@ def init_features(conn):
         CREATE TABLE IF NOT EXISTS tickets(
             id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, body TEXT, created TEXT, reply TEXT);
         CREATE TABLE IF NOT EXISTS admin_alerts(ticket INTEGER,owner INTEGER,PRIMARY KEY(ticket,owner));
+        CREATE TABLE IF NOT EXISTS support_staff(
+            uid INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)));
         CREATE TABLE IF NOT EXISTS visitors(uid INTEGER PRIMARY KEY);
         INSERT OR IGNORE INTO visitors SELECT user_id FROM cars UNION SELECT user_id FROM user_settings
             UNION SELECT uid FROM passes UNION SELECT uid FROM subscriptions UNION SELECT uid FROM tickets;
         CREATE INDEX IF NOT EXISTS passes_owner ON passes(uid,paid);
     """)
+    for value in os.getenv("SUPPORT_AGENT_IDS", "").split(","):
+        value = value.strip()
+        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
+            conn.execute("INSERT OR IGNORE INTO support_staff(uid,enabled) VALUES(?,1)", (int(value),))
+    logger.info("Операторы поддержки: %d", conn.execute(
+        "SELECT COUNT(*) FROM support_staff WHERE enabled=1").fetchone()[0])
 
 
 MAX_ACTIVE_PLANS = 20
@@ -1869,8 +1965,7 @@ async def ticket(message: Message, state: FSMContext):
     await backup()
     logger.warning("Новое обращение по оплате №%d. Для просмотра python support.py", number)
     await message.answer(f"Обращение №{number} зарегистрировано. Ответ придёт сюда.", reply_markup=main_keyboard())
-    if admin_id():
-        await alert_admin(message.bot)
+    await alert_admin(message.bot)
 
 
 @router.message(Command("export"))
@@ -1905,8 +2000,11 @@ async def export_history(message: Message, state: FSMContext):
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    if message.from_user.id == admin_id():
+    uid = private_uid(message)
+    if uid and uid == admin_id():
         await message.answer("Управление ботом — /admin")
+    elif can_support(uid):
+        await message.answer("Обращения пользователей — /admin")
     await message.answer(
         "🚘 <b>АвтоДоктор — твой помощник на дороге</b>\n\n"
         "Что насторожило в автомобиле? Опиши симптом, отправь звук или снимок — "
