@@ -579,6 +579,94 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("нет расшифровки",unknown)
         self.assertNotIn("P030",m.dtc_report("XP0300Z"))
 
+    def test_targeted_optional_questions(self):
+        questions=m.follow_up_questions("Скрип при торможении")
+        self.assertIn("С какой стороны",questions[0])
+        self.assertIn("вибрация",questions[1])
+        self.assertEqual(m.follow_up_questions("Скрип при торможении спереди, вибрации нет"),[])
+        self.assertTrue(any("холодном" in q for q in m.follow_up_questions("Стартер щелкает")))
+        self.assertTrue(any("симптомы" in q for q in m.follow_up_questions("P0300")))
+        self.assertIn("с похожего обращения",m.follow_up_questions("Скрип при торможении",previous=True)[0])
+        self.assertEqual(m.follow_up_questions("Педаль тормоза провалилась",previous=True,service=True),[])
+
+    def test_related_history_scoped_and_escaped(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO cars(id,user_id,name,created_at) VALUES(2,1,'Другой автомобиль','2026-01-01')")
+            conn.execute("INSERT INTO cars(id,user_id,name,created_at) VALUES(3,2,'Чужой автомобиль','2026-01-01')")
+            for uid,car_id,description in (
+                (1,1,"Скрип тормозов <old>"),(1,1,"Гудит коробка"),
+                (1,2,"Тормоза ДРУГАЯ_МАШИНА"),(2,3,"Тормоза ЧУЖОЙ_ПОЛЬЗОВАТЕЛЬ")
+            ):
+                conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(?,?,?,'2026-01-01')",
+                             (uid,car_id,description))
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,'Замена колодок <old>','2026-01-02')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,2,'Колодки ДРУГАЯ_МАШИНА','2026-01-03')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(2,3,'Тормоза ЧУЖОЙ_ПОЛЬЗОВАТЕЛЬ','2026-01-04')")
+        matches, service=m.diagnostic_history(1,1,"Скрип при торможении")
+        self.assertEqual(len(matches),1)
+        self.assertIn("Замена колодок",service["title"])
+        note=m.diagnostic_history_note(matches,service)
+        self.assertIn("&lt;old&gt;",note)
+        self.assertNotIn("ДРУГАЯ_МАШИНА",note)
+        self.assertNotIn("ЧУЖОЙ_ПОЛЬЗОВАТЕЛЬ",note)
+        self.assertEqual(m.diagnostic_history(2,1,"Скрип при торможении"),([],None))
+
+    def test_related_codes_exact_match(self):
+        with m.db() as conn:
+            for description in ("Горит индикатор P0300","Горит индикатор P0420","Горит индикатор P0300 повторно"):
+                conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(1,1,?,'2026-01-01')",(description,))
+        matches,_=m.diagnostic_history(1,1,"Горит индикатор P0300")
+        self.assertEqual(len(matches),2)
+        self.assertTrue(all("P0300" in r["symptoms"] for r in matches))
+
+    @patch.dict(os.environ, {"PLUS_STARS":"99","GROQ_API_KEY":""})
+    async def test_follow_up_finish_uses_one_check(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        state=m.FSMContext(storage=MemoryStorage(),key=StorageKey(bot_id=10,chat_id=1,user_id=1))
+        await state.set_state(m.Diagnosis.symptoms)
+        await state.update_data(car_id=1)
+        self.msg.text="Скрип при торможении"
+        self.msg.caption=None
+        await m.diagnosis_symptoms(self.msg,state)
+        self.assertEqual(await state.get_state(),m.Diagnosis.media.state)
+        self.assertIn("С какой стороны",self.msg.answer.await_args.args[0])
+        self.assertEqual(self.msg.answer.await_args.kwargs["reply_markup"].keyboard[0][0].text,m.DIAG_FINISH)
+        day=datetime.now(timezone.utc).date().isoformat()
+        self.assertEqual(m.used(1,"text",day),0)
+        self.msg.text="Спереди, вибрации нет"
+        await m.diagnosis_invalid(self.msg,state)
+        self.assertIn("Спереди, вибрации нет",(await state.get_data())["symptoms"])
+        self.assertEqual(m.used(1,"text",day),0)
+        self.msg.text=m.DIAG_FINISH
+        with patch.object(m,"extract_media",return_value=None):
+            await m.diagnosis_skip(self.msg,state,AsyncMock())
+        self.assertEqual(m.used(1,"text",day),1)
+        self.assertIsNone(await state.get_state())
+        with m.db() as conn:
+            row=conn.execute("SELECT symptoms,analysis FROM diagnostics").fetchone()
+        self.assertIn("Скрип при торможении",row["symptoms"])
+        self.assertIn("Спереди, вибрации нет",row["symptoms"])
+
+    async def test_history_is_local_not_sent_to_model(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO diagnostics(user_id,car_id,symptoms,created_at) VALUES(1,1,'Скрип тормозов PRIVATE_PAST','2026-01-01')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,'Колодки PRIVATE_SERVICE','2026-01-02')")
+        state=AsyncMock()
+        state.get_data.return_value={"car_id":1,"symptoms":"Скрип при торможении"}
+        self.msg.caption=None
+        with patch.object(m,"extract_media",return_value=None), patch.object(m,"analyze_with_groq",new_callable=AsyncMock) as model:
+            model.return_value="Предварительная оценка"
+            await m.save_diagnosis(self.msg,state,AsyncMock())
+            self.assertEqual(model.await_args.args[0],"Скрип при торможении")
+            self.assertNotIn("PRIVATE_PAST",str(model.await_args.args))
+            self.assertNotIn("PRIVATE_SERVICE",str(model.await_args.args))
+        with m.db() as conn:
+            result=conn.execute("SELECT analysis FROM diagnostics ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("PRIVATE_PAST",result)
+        self.assertIn("PRIVATE_SERVICE",result)
+        self.assertIn("не подтверждение поломки",result)
+
     def test_sound_frequency_ranges(self):
         x=np.sin(np.arange(48000)*2*np.pi*1200/16000)*.3
         result=media.measure(x)
