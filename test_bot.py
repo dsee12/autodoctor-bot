@@ -409,6 +409,140 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with m.db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM service_records").fetchone()[0],0)
 
+    def test_service_cost_and_date_parsing(self):
+        self.assertEqual(m.parse_service_cost("12 500,50 ₽"),(1250050,"RUB"))
+        self.assertEqual(m.parse_service_cost("25.75 EUR"),(2575,"EUR"))
+        self.assertEqual(m.parse_service_cost("10 $"),(1000,"USD"))
+        self.assertEqual(m.parse_service_cost("700"),(70000,"RUB"))
+        self.assertEqual(m.parse_service_cost("—"),(None,None))
+        self.assertEqual(m.fmt_cost(1250050,"RUB"),"12 500,50 ₽")
+        for bad in ["-10 ₽","1,234 ₽","100000001 RUB","10 GBP","abc"]:
+            with self.assertRaises(ValueError):
+                m.parse_service_cost(bad)
+        self.assertEqual(m.parse_service_date("15.06.2020"),"2020-06-15")
+        self.assertEqual(m.parse_service_date("Сегодня"),datetime.now(timezone.utc).date().isoformat())
+        for bad in ["31.02.2020","01.01.2099","вчера"]:
+            with self.assertRaises(ValueError):
+                m.parse_service_date(bad)
+
+    async def test_service_cost_date_workflow(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        state=m.FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=10,chat_id=1,user_id=1))
+        await state.set_state(m.Service.mileage)
+        await state.update_data(car_id=1,title="Масло",details="Фильтр")
+        self.msg.text="1250"
+        await m.service_mileage(self.msg,state)
+        self.assertEqual(await state.get_state(),m.Service.cost.state)
+        self.msg.text="15,20 EUR"
+        await m.service_cost(self.msg,state)
+        self.assertEqual(await state.get_state(),m.Service.date.state)
+        self.msg.text="12.01.2020"
+        await m.service_date(self.msg,state)
+        with m.db() as conn:
+            row=conn.execute("SELECT * FROM service_records").fetchone()
+        self.assertEqual((row["date"],row["cost_minor"],row["currency"],row["mileage"]),
+                         ("2020-01-12",1520,"EUR","1250"))
+        self.assertEqual(m.selected_car(1)["mileage"],"1250")
+        self.assertEqual(m.service_totals(1,1),[("EUR",1520)])
+        self.assertIsNone(await state.get_state())
+
+    def test_service_totals_separate_currencies_and_owner(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date,cost_minor,currency) VALUES(1,1,'A','2020-01-01',1000,'EUR')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date,cost_minor,currency) VALUES(1,1,'B','2020-01-01',2000,'RUB')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date,cost_minor,currency) VALUES(1,1,'C','2020-01-01',3000,'EUR')")
+            conn.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,'Старая','2020-01-01')")
+        self.assertEqual(m.service_totals(1,1),[("EUR",4000),("RUB",2000)])
+        self.assertEqual(m.service_totals(2,1),[])
+        m.init_db()
+        self.assertEqual(m.service_totals(1,1),[("EUR",4000),("RUB",2000)])
+
+    def test_combined_plan_input(self):
+        self.assertEqual(m.parse_plan("01.03.2099 125000 Замена масла"),("Замена масла","2099-03-01",125000))
+        self.assertEqual(m.parse_plan("125000 ТО"),("ТО",None,125000))
+        self.assertRaises(ValueError,m.parse_plan,"01.03.2099 99999999 ТО")
+        self.assertRaises(ValueError,m.parse_plan,"125000")
+
+    def test_multiple_plans_legacy_and_owner(self):
+        with m.db() as conn:
+            conn.execute("INSERT INTO maintenance(car_id,title,km) VALUES(1,'Старая задача',1500)")
+        self.assertEqual(m.add_plan(1,1,"Масло",None,2000),"added")
+        self.assertEqual(m.add_plan(1,1,"масло",None,2000),"duplicate")
+        self.assertEqual(m.add_plan(1,1,"Фильтр","2099-01-01",3000),"added")
+        self.assertEqual(m.add_plan(2,1,"Чужая задача",None,2000),"missing")
+        rows=m.plans_for(1,1)
+        self.assertEqual(len(rows),3)
+        self.assertEqual(m.plans_for(2,1),[])
+        new=next(r for r in rows if r["source"]=="n")
+        self.assertFalse(m.update_plan(2,"n",new["task_id"],"done"))
+        self.assertTrue(m.update_plan(1,"n",new["task_id"],"done"))
+        self.assertEqual(len(m.plans_for(1,1)),2)
+        self.assertTrue(m.update_plan(1,"l",1,"done"))
+        self.assertEqual(len(m.plans_for(1,1)),1)
+        self.assertTrue(m.delete_car(1,1))
+        with m.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM maintenance_tasks").fetchone()[0],0)
+
+    async def test_multiple_reminders_first_condition_and_no_duplicates(self):
+        bot=AsyncMock()
+        self.assertEqual(m.add_plan(1,1,"Пробег сначала","2099-01-01",900),"added")
+        self.assertEqual(m.add_plan(1,1,"Дата сначала","2000-01-01",300000),"added")
+        self.assertEqual(m.add_plan(1,1,"Позже","2099-01-01",1000),"added")
+        await m.notify_due(bot)
+        await m.notify_due(bot)
+        self.assertEqual(bot.send_message.await_count,2)
+        self.assertTrue(all(call.args[0]==1 for call in bot.send_message.await_args_list))
+        with m.db() as conn:
+            conn.execute("UPDATE cars SET mileage='1000' WHERE id=1")
+        await m.notify_due(bot)
+        await m.notify_due(bot)
+        self.assertEqual(bot.send_message.await_count,3)
+
+    def test_plan_limit(self):
+        for i in range(m.MAX_ACTIVE_PLANS):
+            self.assertEqual(m.add_plan(1,1,f"ТО {i}",None,1000+i),"added")
+        self.assertEqual(m.add_plan(1,1,"Последняя",None,2000),"full")
+
+    def test_dtc_local_dictionary(self):
+        self.assertEqual(m.dtc_codes("P0300, P0171 p0300 Р0301 P1999"),["P0300","P0171","P0301","P1999"])
+        report=m.analyze_symptoms("P0300 P0420")
+        self.assertIn("Коды OBD-II",report)
+        self.assertIn("Пропуски воспламенения",report)
+        self.assertIn("каталитической",report)
+        unknown=m.dtc_report("P1999")
+        self.assertIn("нет расшифровки",unknown)
+        self.assertNotIn("P030",m.dtc_report("XP0300Z"))
+
+    def test_sound_frequency_ranges(self):
+        x=np.sin(np.arange(48000)*2*np.pi*1200/16000)*.3
+        result=media.measure(x)
+        self.assertIn("1200 Гц",result)
+        self.assertIn("300–1500 Гц",result)
+        self.assertIn("Источник звука",result)
+        var=x.copy(); var[:16000]*=.1
+        self.assertIn("Уровень звука заметно меняется",media.measure(var))
+
+    async def test_add_symptoms_before_media(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        state=m.FSMContext(storage=MemoryStorage(),key=StorageKey(bot_id=10,chat_id=1,user_id=1))
+        await state.set_state(m.Diagnosis.media)
+        await state.update_data(car_id=1,mode=m.BTN_SOUND,symptoms="Шум при запуске")
+        self.msg.text="Громче на холодную"
+        await m.diagnosis_invalid(self.msg,state)
+        self.assertIn("Громче на холодную",(await state.get_data())["symptoms"])
+        self.assertIn("Шум при запуске",(await state.get_data())["symptoms"])
+        self.assertEqual(await state.get_state(),m.Diagnosis.media.state)
+
+    async def test_direct_media_transitions(self):
+        state=AsyncMock()
+        bot=AsyncMock()
+        with patch.object(m,"save_diagnosis",new_callable=AsyncMock) as save:
+            await m.diagnosis_direct_media(self.msg,state,bot)
+            state.set_state.assert_awaited_once_with(m.Diagnosis.media)
+            save.assert_awaited_once_with(self.msg,state,bot)
+
 
 if __name__ == "__main__":
     unittest.main()
