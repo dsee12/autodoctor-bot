@@ -22,7 +22,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         env = patch.object(m, "DB_PATH", self.root / "test.db")
         env.start()
         self.addCleanup(env.stop)
-        admin = patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":""})
+        admin = patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"", "SUPPORT_AGENT_IDS":""})
         admin.start()
         self.addCleanup(admin.stop)
         m.init_db()
@@ -94,6 +94,71 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_count,3)
         self.assertEqual(bot.send_message.await_args.args[0],1)
         self.assertEqual(m.get_ticket(1)["reply"],self.msg.text)
+
+    @patch.dict(os.environ, {"ADMIN_TELEGRAM_ID":"12", "SUPPORT_AGENT_IDS":"21,invalid,0"})
+    async def test_support_role(self):
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.storage.base import StorageKey
+        m.init_db()
+        self.assertEqual(m.support_ids(), {21})
+        self.assertEqual(m.admin_id(),12)
+        self.assertFalse(m.can_support(1))
+        self.msg.from_user.id = self.msg.chat.id = 21
+        state = m.FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=10,chat_id=21,user_id=21))
+        bot=AsyncMock()
+        await m.admin_panel(self.msg,state,bot)
+        self.assertIn("поддержка",self.msg.answer.await_args.args[0])
+        self.assertNotIn("Баланс",self.msg.answer.await_args.args[0])
+        keys=self.msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual({x.callback_data for row in keys for x in row},{"adm:open:0","adm:done:0"})
+        # The callback message comes from the bot, not the operator.
+        callback_msg=SimpleNamespace(chat=self.msg.chat,from_user=SimpleNamespace(id=10),answer=AsyncMock())
+        cb=SimpleNamespace(message=callback_msg,from_user=self.msg.from_user,data="adm:home",answer=AsyncMock())
+        await m.admin_action(cb,state,bot)
+        self.assertIn("поддержка",callback_msg.answer.await_args.args[0])
+        bot.get_my_star_balance.assert_not_awaited()
+        self.msg.text="/limit 5 100"
+        await m.admin_limit(self.msg,state)
+        self.assertIsNone(m.personal_limit(5))
+        self.msg.text="/supportgrant 5"
+        await m.manage_support(self.msg,state)
+        self.assertFalse(m.can_support(5))
+        with m.db() as conn:
+            conn.execute("INSERT INTO tickets(uid,body,created) VALUES(1,'Тест обращения','2026-01-01')")
+        await m.alert_admin(bot)
+        self.assertEqual({x.args[0] for x in bot.send_message.await_args_list},{12,21})
+        cb.data="adm:view:1"
+        await m.admin_action(cb,state,bot)
+        self.assertIn("Тест обращения",callback_msg.answer.await_args.args[0])
+        cb.data="adm:reply:1"
+        await m.admin_action(cb,state,bot)
+        self.msg.text="Тест ответа"
+        await m.reply_draft(self.msg,state)
+        cb.data="adm:send:"+(await state.get_data())["nonce"]
+        await m.admin_action(cb,state,bot)
+        self.assertEqual(m.get_ticket(1)["reply"],"Тест ответа")
+        self.assertEqual(bot.send_message.await_args.args[0],1)
+        with m.db() as conn:
+            conn.execute("INSERT INTO tickets(uid,body,created) VALUES(1,'Другое обращение','2026-01-01')")
+        cb.data="adm:reply:2"
+        await m.admin_action(cb,state,bot)
+        await m.reply_draft(self.msg,state)
+        cb.data="adm:send:"+(await state.get_data())["nonce"]
+        owner=SimpleNamespace(chat=SimpleNamespace(id=12,type="private"),
+                              from_user=SimpleNamespace(id=12),text="/supportrevoke 21",answer=AsyncMock())
+        await m.manage_support(owner,AsyncMock())
+        m.init_db()
+        self.assertFalse(m.can_support(21))
+        await m.admin_action(cb,state,bot)
+        self.assertIsNone(m.get_ticket(2)["reply"])
+        self.assertEqual(cb.answer.await_args.args[0],"Доступ закрыт.")
+        owner.text="/supportgrant 21"
+        await m.manage_support(owner,AsyncMock())
+        self.assertTrue(m.can_support(21))
+        self.msg.chat.id=-100
+        cb.data="adm:view:2"
+        await m.admin_action(cb,state,bot)
+        self.assertEqual(cb.answer.await_args.args[0],"Доступ закрыт.")
 
     async def test_dashboard(self):
         bot = AsyncMock()
