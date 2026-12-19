@@ -868,7 +868,9 @@ def temporary_diagnosis_car(spec):
     if not isinstance(spec,dict):return None
     make,model=spec.get("make"),spec.get("model")
     if not isinstance(make,str) or not isinstance(model,str) or not (1<=len(make)<=60 and 1<=len(model)<=60):return None
-    return {"id":None,"make":make,"model":model,"name":make+" "+model,"year":"","engine":"","mileage":""}
+    year=str(spec.get("year","") or "")
+    if not re.fullmatch(r"(?:19|20)\d{2}",year):year=""
+    return {"id":None,"make":make,"model":model,"name":make+" "+model,"year":year,"engine":"","mileage":""}
 
 
 AI_GATE = asyncio.Semaphore(2)
@@ -1061,11 +1063,11 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         await diagnosis_vehicle_prompt(message,state,description)
         return await message.answer("В подписи несколько вариантов машины. Укажи одну точную модель и затем отправь файл снова. Лимит не списан.")
     # Never attach a caption explicitly naming another car to the selected one.
-    parsed=driver.parse_vehicle(caption)
+    parsed=driver.parse_vehicle(caption,vehicle_entry=True)
     if parsed:
-        make,model,rest=parsed
-        if not car or driver.car_identity(car)!=driver.identity(make,model):
-            return await prepare_diagnosis_vehicle(message,state,make,model,rest or description,resend=True)
+        make,model,year,rest=driver.vehicle_details(*parsed)
+        if not car or not driver.matches_vehicle(car,make,model,year):
+            return await prepare_diagnosis_vehicle(message,state,make,model,rest or description,resend=True,year=year)
         caption=rest
     symptoms = "\n".join(dict.fromkeys(x for x in (description, caption) if x))
     warnings = critical_warnings(symptoms)
@@ -1167,7 +1169,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             except sqlite3.Error:
                 documented=[]
             if documented:
-                analysis += "\n\n<b>По справочнику этой модели (не диагноз)</b>"
+                analysis += "\n\n<b>По справочнику этой модели (не диагноз)</b>\nСверь поколение, рынок и комплектацию с руководством своей машины."
                 for record in documented:
                     analysis += "\n• "+esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(record["market"])+")."
         if note:
@@ -1182,7 +1184,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         context = diagnostic_history_note(previous, service)
         if context:
             analysis += "\n\n" + context
-        analysis = "🚗 <b>" + esc(car_label(car)) + "</b>\n" + analysis
+        analysis = "🚗 <b>" + esc(diagnosis_car_title(car)) + "</b>\n" + analysis
 
         # The quota check and history write must be one atomic transaction.
         limit = allowance(uid, kind)
@@ -2723,7 +2725,7 @@ def diagnosis_car_title(car):
 
 async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
     """One short initial answer, without spending a diagnosis or waiting for AI."""
-    await state.update_data(car_id=car["id"],temporary_car={"make":car["make"],"model":car["model"]} if car["id"] is None else None,symptoms=symptoms,pending_vehicle=None,pending_ids=[])
+    await state.update_data(car_id=car["id"],temporary_car={"make":car["make"],"model":car["model"],**({"year":car["year"]} if car["year"] else {})} if car["id"] is None else None,symptoms=symptoms,pending_vehicle=None,pending_ids=[])
     if not symptoms:
         await state.set_state(Diagnosis.symptoms)
         return await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\nЧто случилось? Напиши как есть, например: «Не заводится» или «Стук спереди». Можно приложить запись или фото.\n"
@@ -2746,25 +2748,27 @@ async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
 async def diagnosis_vehicle_prompt(message,state,symptoms=""):
     await state.update_data(car_id=None,temporary_car=None,pending_vehicle=None,pending_ids=[],symptoms=symptoms)
     await state.set_state(Diagnosis.vehicle)
-    prompt="Какая машина? Напиши марку и модель, например <b>ВАЗ 2114</b> или <b>Toyota Camry</b>. Можно сразу с проблемой: «ВАЗ 2114, не заводится»."
+    prompt="Какая машина? Напиши марку и модель, например <b>ВАЗ 2114</b> или <b>Toyota Camry</b>. Можно сразу с годом и проблемой: «ВАЗ 2114 2009, не заводится». Если год не знаешь, пропусти его."
     if symptoms:prompt=driver.first_action(symptoms,critical_warnings(symptoms))+"\n\n"+prompt
     await message.answer(prompt,reply_markup=flow_keyboard())
 
 
-async def prepare_diagnosis_vehicle(message,state,make,model,symptoms="",*,resend=False,uid=None):
+async def prepare_diagnosis_vehicle(message,state,make,model,symptoms="",*,resend=False,uid=None,year=""):
     """Exact identity only; no automatic insertion or selection of a nearby model."""
     uid=uid if uid is not None else message.from_user.id
     await state.update_data(mode=None)
-    target=driver.identity(make,model)
-    matches=[c for c in cars_for(uid) if driver.car_identity(c)==target]
+    make,model,parsed_year,symptoms=driver.vehicle_details(make,model,symptoms)
+    year=year or parsed_year
+    spec={"make":make,"model":model,**({"year":year} if year else {})}
+    matches=[c for c in cars_for(uid) if driver.matches_vehicle(c,make,model,year)]
     if len(matches)==1:
         await diagnosis_question(message,state,matches[0],symptoms,uid=uid)
         if resend:await message.answer("Файл ещё не обработан. После уточнения машины отправь его снова.")
         return
     await state.set_state(Diagnosis.confirm)
-    await state.update_data(car_id=None,temporary_car=None,pending_vehicle={"make":make,"model":model},pending_ids=[c["id"] for c in matches],symptoms=symptoms,resend_media=resend)
+    await state.update_data(car_id=None,temporary_car=None,pending_vehicle=spec,pending_ids=[c["id"] for c in matches],symptoms=symptoms,resend_media=resend)
     prompt=driver.first_action(symptoms,critical_warnings(symptoms))+"\n\n" if symptoms else ""
-    prompt+=f"🚗 Ты указал: <b>{esc(make)} {esc(model)}</b>."
+    prompt+=f"🚗 Ты указал: <b>{esc(make)} {esc(model)}{(' · '+esc(year)) if year else ''}</b>."
     if matches:
         # Two cars of the same model can have different engines and histories.
         markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=(c["name"]+" · "+diagnosis_car_title(c))[:62],callback_data=f"diag:choose:{c['id']}")] for c in matches[:10]])
@@ -2793,17 +2797,17 @@ async def diagnosis_confirm_vehicle(message,state):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         owned=conn.execute("SELECT * FROM cars WHERE user_id=?",(uid,)).fetchall()
-        duplicates=[c for c in owned if driver.car_identity(c)==driver.identity(spec["make"],spec["model"])]
+        duplicates=[c for c in owned if driver.matches_vehicle(c,spec["make"],spec["model"],spec.get("year",""))]
         if len(duplicates)==1:cid=duplicates[0]["id"]
         elif not duplicates and len(owned)<limit:
             columns=["user_id","name","make","model","year","engine","mileage","created_at"]
-            values=[uid,spec["make"]+" "+spec["model"],spec["make"],spec["model"],"","","",now_iso()]
+            values=[uid,spec["make"]+" "+spec["model"],spec["make"],spec["model"],spec.get("year",""),"","",now_iso()]
             if "brand" in {r["name"] for r in conn.execute("PRAGMA table_info(cars)")}:
                 columns.insert(2,"brand");values.insert(2,spec["make"])
             cid=conn.execute(f"INSERT INTO cars({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",values).lastrowid
         if cid:_save_selected(conn,uid,cid)
     if len(duplicates)>1:
-        return await prepare_diagnosis_vehicle(message,state,spec["make"],spec["model"],data.get("symptoms",""),resend=data.get("resend_media",False))
+        return await prepare_diagnosis_vehicle(message,state,spec["make"],spec["model"],data.get("symptoms",""),resend=data.get("resend_media",False),year=spec.get("year",""))
     if not cid:
         return await message.answer("Лимит машин в гараже достигнут. Нажми «Без добавления в гараж», чтобы получить разбор именно этого автомобиля.",reply_markup=diagnostic_confirm_keyboard())
     await diagnosis_question(message,state,get_car(uid,cid),data.get("symptoms",""))
@@ -2822,7 +2826,8 @@ async def diagnosis_once(message,state):
 async def diagnosis_choose_identical(callback,state):
     data=await state.get_data();cid=int(callback.data.rsplit(":",1)[-1]);uid=callback.from_user.id
     car=get_car(uid,cid)
-    if not car or cid not in data.get("pending_ids",[]):
+    spec=data.get("pending_vehicle") or {}
+    if not car or cid not in data.get("pending_ids",[]) or not spec or not driver.matches_vehicle(car,spec["make"],spec["model"],spec.get("year","")):
         return await callback.answer("Выбери машину из текущего списка.",show_alert=True)
     await callback.answer("Машина выбрана")
     await diagnosis_question(callback.message,state,car,data.get("symptoms",""),uid=uid)
@@ -2833,11 +2838,14 @@ async def diagnosis_choose_identical(callback,state):
 @router.message(Diagnosis.confirm,F.audio|F.voice|F.video|F.video_note|F.photo|F.document)
 async def diagnosis_vehicle_media(message,state):
     caption=clean(getattr(message,"caption",None),800)
-    parsed=driver.parse_vehicle(caption)
+    parsed=driver.parse_vehicle(caption,vehicle_entry=True)
     data=await state.get_data()
+    if driver.ambiguous_vehicle(caption):
+        if critical_warnings(caption):await message.answer(driver.first_action(caption,critical_warnings(caption)))
+        return await message.answer("В подписи несколько вариантов машины. Укажи марку и модель точно; файл пока не обработан.")
     if parsed:
-        make,model,symptoms=parsed
-        return await prepare_diagnosis_vehicle(message,state,make,model,symptoms or data.get("symptoms",""),resend=True)
+        make,model,year,symptoms=driver.vehicle_details(*parsed)
+        return await prepare_diagnosis_vehicle(message,state,make,model,symptoms or data.get("symptoms",""),resend=True,year=year)
     combined=clean("\n".join(x for x in (data.get("symptoms"),caption) if x),1000)
     if data.get("pending_vehicle"):
         await state.update_data(symptoms=combined,resend_media=True)
@@ -2852,10 +2860,10 @@ async def diagnosis_vehicle_text(message,state):
     text=clean(message.text,1000);data=await state.get_data();parsed=driver.parse_vehicle(text,vehicle_entry=True)
     if driver.ambiguous_vehicle(text):
         if critical_warnings(text):await message.answer(driver.first_action(text,critical_warnings(text)))
-        return await message.answer("Укажи одну точную модель автомобиля, без вариантов. Например: ВАЗ 2114.")
+        return await message.answer("Укажи марку и одну точную модель автомобиля. Например: LADA Нива или Chevrolet Niva.")
     if parsed:
-        make,model,symptoms=parsed
-        return await prepare_diagnosis_vehicle(message,state,make,model,symptoms or data.get("symptoms",""),resend=data.get("resend_media",False))
+        make,model,year,symptoms=driver.vehicle_details(*parsed)
+        return await prepare_diagnosis_vehicle(message,state,make,model,symptoms or data.get("symptoms",""),resend=data.get("resend_media",False),year=year)
     if driver.looks_like_symptom(text) or critical_warnings(text):
         combined=clean("\n".join(x for x in (data.get("symptoms"),text) if x),1000)
         if data.get("pending_vehicle"):
@@ -2924,7 +2932,7 @@ async def diagnosis_symptoms(message: Message, state: FSMContext):
     if driver.ambiguous_vehicle(text):
         if critical_warnings(text):await message.answer(driver.first_action(text,critical_warnings(text)))
         return await diagnosis_vehicle_prompt(message,state,data.get("symptoms",""))
-    parsed=driver.parse_vehicle(text,vehicle_entry=bool(re.fullmatch(r"211[345]",text)))
+    parsed=driver.parse_vehicle(text,vehicle_entry=True)
     if parsed:return await prepare_diagnosis_vehicle(message,state,*parsed)
     car=get_car(message.from_user.id,data.get("car_id",0)) or temporary_diagnosis_car(data.get("temporary_car"))
     if not car:return await diagnosis_vehicle_prompt(message,state,text)
@@ -2953,10 +2961,10 @@ async def diagnosis_invalid(message: Message, state: FSMContext):
     if driver.ambiguous_vehicle(text):
         if critical_warnings(text):await message.answer(driver.first_action(text,critical_warnings(text)))
         return await diagnosis_vehicle_prompt(message,state,data.get("symptoms",""))
-    parsed=driver.parse_vehicle(text)
+    parsed=driver.parse_vehicle(text,vehicle_entry=True)
     if parsed:
-        make,model,rest=parsed
-        return await prepare_diagnosis_vehicle(message,state,make,model,rest or data.get("symptoms",""))
+        make,model,year,rest=driver.vehicle_details(*parsed)
+        return await prepare_diagnosis_vehicle(message,state,make,model,rest or data.get("symptoms",""),year=year)
     combined=clean("\n".join(x for x in (data.get("symptoms"),text) if x),1000)
     await state.update_data(symptoms=combined)
     warnings=critical_warnings(combined)
@@ -3977,7 +3985,7 @@ async def fallback(message: Message, state: FSMContext):
         await message.answer("Ответь текстом или нажми «❌ Отмена».")
     else:
         text=clean(getattr(message,"text",None),1000)
-        if text and not text.startswith("/") and (driver.parse_vehicle(text,vehicle_entry=bool(re.fullmatch(r"211[345]",text))) or driver.ambiguous_vehicle(text) or critical_warnings(text) or (driver.looks_like_symptom(text) and not re.search(r"\b(?:бот|приложени|подписк|оплат|лимит)\w*",text,re.I))):
+        if text and not text.startswith("/") and (driver.parse_vehicle(text,vehicle_entry=True) or driver.ambiguous_vehicle(text) or critical_warnings(text) or (driver.looks_like_symptom(text) and not re.search(r"\b(?:бот|приложени|подписк|оплат|лимит)\w*",text,re.I))):
             car=selected_car(message.from_user.id)
             await state.update_data(car_id=car["id"] if car else None)
             await state.set_state(Diagnosis.symptoms if car else Diagnosis.vehicle)
