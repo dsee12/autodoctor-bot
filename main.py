@@ -21,6 +21,9 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
 import extras
 import advanced
 import acoustics
+import sound_diagnostics
+PROCESS_STARTED = time.monotonic()
+LAST_BACKGROUND_OK = None
 import miniapp
 MINIAPP_READY = False
 from aiogram.fsm.storage.memory import SimpleEventIsolation
@@ -943,6 +946,10 @@ async def _analyze_with_groq(symptoms: str, car, image=None, measurement="") -> 
             "Для неизвестного кода не придумывай значение; попроси сведения о блоке и сканере.")
     if measurement:
         request["content"] += "\nИзмерение аудио (не диагноз): " + measurement
+        features=acoustics.safe_features(getattr(measurement,"features",None))
+        if features:
+            request["content"] += "\nЛокальные условные направления: "+sound_diagnostics.triage(features,symptoms)
+        payload["messages"][0]["content"] += " Не связывай частоту с конкретной деталью; не утверждай, что поломка доказана. Не советуй воспроизводить шум."
     if image:
         payload["model"] = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b")
         request["content"] = [
@@ -1157,6 +1164,14 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             analysis = (first+"\n\nПо измерению звука нельзя установить причину поломки. "
                         "В следующем обращении добавь в подпись, где и когда уже был слышен шум, "
                         "менялся ли он раньше при разгоне или прогреве, и есть ли другие симптомы. Не повторяй симптом специально.")
+        if sound_features:
+            local_sound = "<b>🎙 Разбор звука</b>\n"+esc(sound_diagnostics.triage(sound_features,symptoms))
+            if not symptoms:
+                analysis=first+"\n\n"+local_sound
+            elif analysis.startswith(first):
+                analysis=first+"\n\n"+local_sound+analysis[len(first):]
+            else:
+                analysis=first+"\n\n"+local_sound+"\n\n"+analysis
         if not warnings and not isinstance(analysis,assistant_rules.PanelResult):
             direction=assistant_rules.start_direction(symptoms)
             if direction:analysis += "\n\n<b>По твоим уточнениям</b>\n"+esc(direction)
@@ -1185,6 +1200,9 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         if sound_features and car["id"] is not None:
             with db() as conn:
                 earlier=acoustics.previous(conn,uid,car["id"])
+                similar=acoustics.personal_repair_match(conn,uid,car["id"],sound_features,symptoms)
+            if similar:
+                analysis += "\n\n"+esc(similar)
             comparison=acoustics.comparison(sound_features,earlier)
             if comparison:
                 analysis += "\n\n"+esc(comparison)
@@ -2016,6 +2034,8 @@ async def reminders(bot):
             await notify_due(bot)
             await daily_backup()
             await health_alerts(bot)
+            global LAST_BACKGROUND_OK
+            LAST_BACKGROUND_OK = time.monotonic()
         except Exception as exc:
             logger.warning("Проверка ТО (%s)", type(exc).__name__)
             note_failure("background")
@@ -3100,6 +3120,11 @@ async def show_passport(message, uid):
     lines.append("Топливо: " + (" · ".join(fmt_cost(a,c) for c,a in fuel["costs"]) or "расходы не указаны"))
     if fuel["consumption"] is not None:
         lines.append(f"Расход последнего полного цикла: {fuel['consumption']:.1f} л/100 км".replace(".",","))
+    pending=max(0,count[0]-outcomes.get("fixed",0))
+    lines += ["\n<b>Карта состояния по истории</b>",
+              f"🟢 Устранено по отметке владельца: {outcomes.get('fixed',0)}",
+              f"🟡 Нет отметки об устранении: {pending}",
+              "Это состояние записей, а не техническая оценка машины."]
     if outcomes:
         lines.append("Результаты ремонта по отметкам владельца: " + ", ".join(
             f"{extras.OUTCOMES[k]} — {v}" for k,v in outcomes.items()))
@@ -3114,8 +3139,9 @@ async def workshop_report(message, uid):
     cid = car["id"]
     with db() as conn:
         checks = conn.execute("""SELECT d.id,d.created_at,d.symptoms,d.analysis,d.status,
-                    f.outcome,f.note FROM diagnostics d LEFT JOIN repair_feedback f
+                    f.outcome,f.note,a.features AS audio_features FROM diagnostics d LEFT JOIN repair_feedback f
                     ON f.diagnosis_id=d.id AND f.uid=d.user_id
+                    LEFT JOIN sound_features a ON a.diagnosis_id=d.id
                     WHERE d.user_id=? AND d.car_id=? ORDER BY d.id DESC LIMIT 12""", (uid,cid)).fetchall()
         service = conn.execute("""SELECT date,title,details,mileage FROM service_records
             WHERE user_id=? AND car_id=? ORDER BY date DESC,id DESC LIMIT 12""", (uid,cid)).fetchall()
@@ -3133,9 +3159,13 @@ async def workshop_report(message, uid):
         lines.append(f"\n{row['created_at'][:16]} · обращение №{row['id']}\n"
                      f"Симптомы: {clean(row['symptoms'],600)}\n"
                      f"Предварительный результат: {clean(plain(row['analysis']),1000)}")
+        audio=acoustics.brief(acoustics.unpack(row["audio_features"]))
+        if audio:
+            lines.append("Измерения аудио: "+audio)
         if row["outcome"] in extras.OUTCOMES:
             lines.append("Отметка владельца: " + extras.OUTCOMES[row["outcome"]] +
                          (" · " + clean(row["note"],350) if row["note"] else ""))
+    lines.append("\nПРОСЬБА К МАСТЕРУ: проверить указанные симптомы, подтвердить источник шума и согласовать перечень работ и стоимость до замены деталей.")
     lines.append("\nОБСЛУЖИВАНИЕ")
     if not service:
         lines.append("Нет записей.")
@@ -3152,20 +3182,22 @@ async def estimate_start(message, state):
     await state.set_state(Extra.estimate)
     await message.answer("💰 <b>Смета ремонта</b>\nВведи валюту, диапазон стоимости запчастей и работ (суммы из предложений сервиса).\n"
                          "Например: <code>RUB 10000-14000 5000-7000</code>\n"
-                         "Можно ввести точные суммы: <code>RUB 10000 5000</code>. Поддерживаются RUB, EUR, USD. "
+                         "Можно ввести точные суммы: <code>RUB 10000 5000</code>. По желанию добавь запас: <code>RUB 10000 5000 10%</code>. Поддерживаются RUB, EUR, USD. "
                          "Это калькулятор твоих цен, не рыночная оценка.",reply_markup=flow_keyboard())
 
 
 @router.message(Extra.estimate,F.text,NOT_MENU)
 async def estimate_save(message,state):
     try:
-        currency,parts,labor=extras.parse_estimate(message.text)
+        currency,parts,labor,reserve=extras.parse_estimate_budget(message.text)
     except ValueError:
         return await message.answer("Проверь формат: <code>RUB 10000-14000 5000-7000</code>. Только положительные или нулевые суммы.")
     total=(parts[0]+labor[0],parts[1]+labor[1])
+    with_reserve=extras.budget_with_reserve(total,reserve)
+    reserve_line=(f"\nС выбранным запасом {reserve}%: {amount_range(with_reserve,currency)}" if reserve else "")
     await state.clear()
     await message.answer(f"💰 <b>Предварительная смета</b>\nЗапчасти: {amount_range(parts,currency)}\n"
-                         f"Работы: {amount_range(labor,currency)}\n\n<b>Итого: {amount_range(total,currency)}</b>\n"
+                         f"Работы: {amount_range(labor,currency)}\n\n<b>Итого: {amount_range(total,currency)}</b>{reserve_line}\n"
                          "Расчёт по введённым суммам. Дополнительные работы и детали могут увеличить итог.",
                          reply_markup=main_keyboard())
 
@@ -3214,11 +3246,16 @@ async def road_help(message, key="road"):
             "Следуй местным правилам и указаниям диспетчера. Не пытайся специально воспроизводить неисправность.")
     if key=="road:danger":
         base += "\n\nПри потере тормозов/управления, дыме, утечке топлива или иных опасных признаках не продолжай поездку. Обратись за профессиональной помощью."
+    elif key=="road:noise":
+        base += "\n\nПри сильном новом стуке, скрежете, вибрации, изменении управления или красном предупреждении не продолжай поездку. Не разгоняйся и не записывай шум специально. Сообщи специалисту, где и когда он уже был слышен."
+    elif key=="road:engine":
+        base += "\n\nПри перегреве, красном предупреждении о давлении масла, дыме или утечке топлива после безопасной остановки заглуши двигатель. Не открывай горячую систему охлаждения и не запускай мотор повторно. При угрозе пожара отойди в безопасное место и вызывай экстренную помощь."
     elif key=="road:tow":
         base += ("\n\n<b>Что сообщить службе помощи</b>\nМарка и модель машины, место остановки и направление дороги, какие симптомы уже наблюдались, "
                  "есть ли пострадавшие или опасность. Точное местоположение передавай непосредственно диспетчеру. "
                  "АвтоДоктор не вызывает эвакуатор самостоятельно.")
     await message.answer(base,reply_markup=extra_keys([("Опасные признаки","road:danger")],
+              [("Стук / скрежет / вибрация","road:noise")], [("Перегрев / масло / дым","road:engine")],
               [("Что сказать эвакуатору","road:tow")],[("← Инструменты","menu")]))
 
 
@@ -3428,7 +3465,7 @@ async def extra_callback(callback,state,bot):
                 extras.cancel_broadcast(conn,uid,int(parts[2]))
             return await broadcast_panel(msg,uid,state)
         return
-    if key in {"menu","report","estimate","fuel","passport","road","road:danger","road:tow","referral","feedback","news","advanced"}:
+    if key in {"menu","report","estimate","fuel","passport","road","road:danger","road:tow","road:noise","road:engine","referral","feedback","news","advanced"}:
         await state.clear()
         return await extra_screen(msg,state,bot,uid,key)
     if len(parts)==2 and re.fullmatch(r"[0-9]{1,15}",parts[1]):
@@ -3508,6 +3545,7 @@ async def broadcast_worker(bot):
 # ----- Extended driver tools and owner controls (AutoDoctor 3.0) -----
 class Advanced(StatesGroup):
     vin = State()
+    vin_confirm = State()
     promo = State()
     search = State()
     parts = State()
@@ -3692,7 +3730,16 @@ async def vin_input(message,state):
     if not complete:
         lines.append("⚠️ Источник сообщил ошибку или частичное распознавание. Не считай эти поля подтверждёнными.")
     lines.append("Охват ограничен; сверь данные с документами и каталогом производителя. Не является отчётом об истории.")
-    await message.answer("\n".join(lines),reply_markup=advanced_keys([("← Инструменты","back")]))
+    keys=[]
+    decoded=advanced.vin_garage_fields(fields,complete)
+    if decoded:
+        nonce=secrets_token()
+        await state.set_state(Advanced.vin_confirm)
+        await state.update_data(vin_specs=decoded,vin_nonce=nonce)
+        lines.append("Проверь марку, модель и год по документам. Если совпадают, можно заполнить карточку в гараже без сохранения VIN.")
+        keys.append([("Заполнить карточку авто","vinadd:"+nonce)])
+    keys.append([("← Инструменты","back")])
+    await message.answer("\n".join(lines),reply_markup=advanced_keys(*keys))
 
 
 @router.message(Advanced.parts,F.text,NOT_MENU)
@@ -3760,6 +3807,21 @@ async def advanced_callback(callback,state):
     if not uid:
         return await callback.answer("Доступ закрыт.",show_alert=True)
     key=callback.data[3:]
+    if key.startswith("vinadd:"):
+        data=await state.get_data()
+        if await state.get_state()!=Advanced.vin_confirm.state or key!="vinadd:"+str(data.get("vin_nonce")):
+            return await callback.answer("Кнопка устарела. Запроси VIN заново.",show_alert=True)
+        specs=data.get("vin_specs")
+        if not isinstance(specs,dict):
+            return await callback.answer("Данные устарели.",show_alert=True)
+        if len(cars_for(uid))>=allowance(uid,"cars"):
+            await state.clear()
+            return await callback.answer("Лимит автомобилей достигнут.",show_alert=True)
+        await callback.answer()
+        await state.clear()
+        await state.set_state(AddCar.step)
+        await state.update_data(index=4,values=specs)
+        return await callback.message.answer("Карточка заполнена по подтверждённым тобой сведениям. "+ADD_STEPS[4][1],reply_markup=flow_keyboard(optional=True))
     if key.startswith("rate:"):
         parts=key.split(":")
         if len(parts)!=3 or not re.fullmatch(r"[0-9]{1,15}",parts[1]) or parts[2] not in "12345" or len(parts[2])!=1:
@@ -3820,7 +3882,9 @@ async def health_screen(message):
     import shutil
     free=shutil.disk_usage(DB_PATH.resolve().parent).free//(1024*1024)
     labels={"analysis":"Диагностика (внешний сервис)","backup":"Копирование базы","handler":"Обработка событий","vin":"VIN-сервис","background":"Фоновые задачи"}
-    lines=["🛡 <b>Работоспособность и качество</b>",f"Бот отвечает · место на диске {free} МБ",f"Последний локальный снимок БД: {last}",
+    background_status=(f"{int((time.monotonic()-LAST_BACKGROUND_OK)/60)} мин назад" if LAST_BACKGROUND_OK is not None else "ещё не завершена")
+    lines=["🛡 <b>Работоспособность и качество</b>",f"Бот отвечает · место на диске {free} МБ",
+           f"Текущий процесс работает {int((time.monotonic()-PROCESS_STARTED)/60)} мин",f"Последняя успешная фоновая проверка: {background_status}",f"Последний локальный снимок БД: {last}",
            f"Пользователей с диагностиками сегодня: {checks}",f"Оценок: {ratings[0]} · средняя: {ratings[1]:.2f}/5" if ratings[0] else "Оценок пока нет",
            f"Реферальных наград: {rewards} · активаций промокодов: {promo}","Ошибки сегодня (UTC):"]
     lines.extend(f"• {label}: {failures.get(k,0)}" for k,label in labels.items())
