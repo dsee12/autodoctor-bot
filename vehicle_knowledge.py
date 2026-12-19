@@ -7,6 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 from typing import Any
+from diagnostic_flow import identity, BRANDS
 
 
 def _norm(value: Any) -> str:
@@ -96,33 +97,37 @@ def find_vehicle_issues(
     symptom_words = _search_terms(symptoms)
     rows: list[dict] = []
 
+    target=identity(make,model)
+    # Match the explicitly identified brand only, including its known spelling
+    # aliases. SQLite's lower() does not casefold Cyrillic.
+    canonical=BRANDS.get(make.casefold(),make)
+    aliases={make,canonical,*[a for a,b in BRANDS.items() if b==canonical]}
+    spellings=sorted({variant for a in aliases for variant in (a,a.lower(),a.upper(),a.title())})
+    placeholders=",".join("?" for _ in spellings)
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         candidates = conn.execute(
-            """SELECT * FROM vehicle_issues
-               WHERE lower(make)=lower(?) AND status='active'
+            f"""SELECT * FROM vehicle_issues
+               WHERE (make IN ({placeholders}) OR lower(make) IN ({placeholders})) AND status='active'
                ORDER BY CASE evidence_type
                    WHEN 'recall' THEN 0 WHEN 'tsb' THEN 1
                    WHEN 'manufacturer' THEN 2 ELSE 3 END,
                    updated_at DESC
                """,
-            (make,),
+            (*spellings,*[s.lower() for s in spellings]),
         ).fetchall()
-
-    def model_key(name):
-        return re.sub(r"[\s‐‑–-]+", "", name.casefold())
-
-    target = model_key(model)
     for row in candidates:
-        if not target or target not in {model_key(part) for part in row["model"].split(",")}:
+        if not target[1] or target not in {identity(row["make"],part) for part in row["model"].split(",")}:
             continue
         item = dict(row)
+        if year is None and (item["year_from"] is not None or item["year_to"] is not None):
+            continue
         if year is not None:
             if item["year_from"] is not None and year < item["year_from"]:
                 continue
             if item["year_to"] is not None and year > item["year_to"]:
                 continue
-        if item["engine"] and engine and _norm(item["engine"]) not in engine:
+        if item["engine"] and (not engine or _norm(item["engine"]) != engine):
             continue
         # Название узла и признаки важнее общего описания кампании.
         component_terms = _search_terms(item.get("component"))
