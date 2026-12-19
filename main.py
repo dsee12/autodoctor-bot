@@ -119,7 +119,7 @@ ADD_STEPS = [
     ("make", "Марка автомобиля? Например: Toyota. Можно «—».", False),
     ("model", "Модель? Например: Camry. Можно «—».", False),
     ("year", "Год выпуска? Например: 2015. Можно «—».", False),
-    ("engine", "Какой двигатель? Например: 2.5 бензин. Можно «—».", False),
+    ("engine", "Какой двигатель? Например: 2.5 бензин или 2AR-FE (если знаешь код). Можно «—».", False),
     ("mileage", "Какой пробег (км)? Например: 125000. Можно «—».", False),
 ]
 
@@ -896,7 +896,7 @@ async def _analyze_with_groq(symptoms: str, car, image=None, measurement="") -> 
         logger.exception("Не удалось получить сведения из базы неисправностей")
         knowledge_context = ""
     knowledge_instruction = (
-        "Используй совпадения только как гипотезы. Записи reference_only — справочные направления проверки, не статистика частоты и не подтверждённые дефекты. Не упоминай отзывные кампании. "
+        "Используй совпадения только как гипотезы. Записи reference_only и conditional — справочные направления проверки, не статистика частоты и не подтверждённые дефекты; conditional требует сверки рынка, VIN, модельного года и комплектации. Не обещай применимость бюллетеня, гарантию или бесплатный ремонт. Не упоминай отзывные кампании. "
         "Не запрашивай повторно данные из гаража. Не утверждай, что дефект подтверждён. Не расширяй их на другие годы, двигатели или рынки. "
         "Не показывай пользователю внутренние названия баз, названия источников, ссылки и URL. "
         "Если база пуста, не утверждай, что проверил типичные неисправности модели."
@@ -1165,9 +1165,17 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         # only shown for a matching documented year and model; market is visible.
         if not isinstance(analysis,assistant_rules.PanelResult):
             try:
-                documented=[r for r in find_vehicle_issues(DB_PATH,car,symptoms,limit=5) if r["evidence_type"]=="manual"][:2]
+                matched=find_vehicle_issues(DB_PATH,car,symptoms,limit=10)
+                documented=[r for r in matched if r["evidence_type"]=="manual"][:2]
+                technical=[r for r in matched if r["confidence"]=="conditional"][:1]
             except sqlite3.Error:
-                documented=[]
+                documented=[];technical=[]
+            if technical:
+                record=technical[0]
+                scope="; ".join(v for v in (record["engine"],record["transmission"],record["market"]) if v)
+                analysis += ("\n\n<b>Дополнительная проверка по модификации</b>\n"
+                             "Это документированный пример, не диагноз. Проверить модельный год, рынок, VIN и комплектацию.\n"
+                             +esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(scope)+").")
             if documented:
                 analysis += "\n\n<b>По справочнику этой модели (не диагноз)</b>\nСверь поколение, рынок и комплектацию с руководством своей машины."
                 for record in documented:
@@ -2728,7 +2736,7 @@ async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
     await state.update_data(car_id=car["id"],temporary_car={"make":car["make"],"model":car["model"],**({"year":car["year"]} if car["year"] else {})} if car["id"] is None else None,symptoms=symptoms,pending_vehicle=None,pending_ids=[])
     if not symptoms:
         await state.set_state(Diagnosis.symptoms)
-        return await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\nЧто случилось? Напиши как есть, например: «Не заводится» или «Стук спереди». Можно приложить запись или фото.\n"
+        return await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\nЧто случилось? Напиши как есть, например: «Не заводится» или «Стук спереди». Можно приложить запись или фото. Если известны коды агрегатов, допиши: «; двигатель: 2AR-FE; коробка: U760E».\n"
                                     "Описание и параметры авто могут обрабатываться внешним сервисом. Не присылай личные данные и не переписывайся за рулём.",reply_markup=diagnostic_input_keyboard())
     await state.set_state(Diagnosis.media)
     warnings=critical_warnings(symptoms)
