@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -19,6 +20,7 @@ import extras
 STATIC = Path(__file__).resolve().parent / "webapp"
 MAX_AGE = 3600
 MAX_KM = 3_000_000
+log = logging.getLogger(__name__)
 
 
 def app_url():
@@ -66,9 +68,19 @@ def init(conn):
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS miniapp_ops(
       uid INTEGER NOT NULL, op_id TEXT NOT NULL, action TEXT NOT NULL,
-      car_id INTEGER NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(uid,op_id));
+      car_id INTEGER NOT NULL, created INTEGER NOT NULL, payload_hash TEXT, PRIMARY KEY(uid,op_id));
     CREATE INDEX IF NOT EXISTS miniapp_ops_created ON miniapp_ops(created);
+    CREATE TABLE IF NOT EXISTS miniapp_mileage(
+      uid INTEGER NOT NULL, car_id INTEGER NOT NULL REFERENCES cars(id) ON DELETE CASCADE,
+      day TEXT NOT NULL, km INTEGER NOT NULL CHECK(km BETWEEN 0 AND 3000000),
+      PRIMARY KEY(uid,car_id,day));
+    CREATE INDEX IF NOT EXISTS miniapp_service_date ON service_records(user_id,car_id,date);
+    CREATE INDEX IF NOT EXISTS miniapp_diagnostic_date ON diagnostics(user_id,car_id,created_at);
+    CREATE INDEX IF NOT EXISTS miniapp_fuel_date ON fuel_records(uid,car_id,created);
     """)
+    # Existing operation receipts remain valid and no user data is rewritten.
+    if "payload_hash" not in {row[1] for row in conn.execute("PRAGMA table_info(miniapp_ops)")}:
+        conn.execute("ALTER TABLE miniapp_ops ADD COLUMN payload_hash TEXT")
 
 
 def text_field(value,max_len,required=False):
@@ -109,8 +121,21 @@ def short(value,n=150):
 
 
 def mileage(value):
-    digits=re.sub(r"\D","",str(value or ""))
-    return min(MAX_KM,int(digits)) if 0<len(digits)<=12 else None
+    if value is None or isinstance(value,bool):
+        return None
+    raw=str(value).strip()
+    if not re.fullmatch(r"(?:[0-9]{1,7}|[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,2})",raw):
+        return None
+    km=int(re.sub(r"[ \u00a0\u202f]","",raw))
+    return km if 0<=km<=MAX_KM else None
+
+
+def mileage_points(conn,uid,cid):
+    by_day=dict(advanced.mileage_history(conn,uid,cid))
+    rows=conn.execute("SELECT day,km FROM miniapp_mileage WHERE uid=? AND car_id=? ORDER BY day DESC LIMIT 6",(uid,cid))
+    for day,km in rows:
+        by_day[day]=max(km,by_day.get(day,0))
+    return sorted(by_day.items())[-6:]
 
 
 def plans(conn,uid,cid):
@@ -138,17 +163,17 @@ def snapshot(conn,uid,requested=None):
     cid=selected["id"]
     months,costs=advanced.cost_history(conn,uid,cid)
     history=conn.execute("""SELECT kind,stamp,title,detail,amount,currency,km FROM (
-        SELECT 'service' kind,date stamp,title,details detail,cost_minor amount,currency,mileage km
+        SELECT 'service' kind,date stamp,title,details detail,cost_minor amount,currency,mileage km,id
         FROM service_records WHERE user_id=? AND car_id=?
-        UNION ALL SELECT 'diag',created_at,coalesce(symptoms,''),analysis,NULL,NULL,NULL
-        FROM diagnostics WHERE user_id=? AND car_id=?) ORDER BY stamp DESC LIMIT 24""",(uid,cid,uid,cid)).fetchall()
+        UNION ALL SELECT 'diag',created_at,coalesce(symptoms,''),analysis,NULL,NULL,NULL,id
+        FROM diagnostics WHERE user_id=? AND car_id=?) ORDER BY stamp DESC,kind,id DESC LIMIT 24""",(uid,cid,uid,cid)).fetchall()
     fuel=extras.fuel_summary(conn,uid,cid)
     counts=conn.execute("""SELECT
          (SELECT COUNT(*) FROM service_records WHERE user_id=? AND car_id=?),
          (SELECT COUNT(*) FROM diagnostics WHERE user_id=? AND car_id=?)""",(uid,cid,uid,cid)).fetchone()
     total={currency:[{"month":month,"service":v.get((month,"service"),0),"fuel":v.get((month,"fuel"),0)} for month in months] for currency,v in costs.items()}
     return {"cars":cars,"selected":cid,"stats":{"costs":total,"fuelCount":fuel["count"],"consumption":fuel["consumption"],
-        "mileage":advanced.mileage_history(conn,uid,cid),"fuelCycles":advanced.fuel_cycles(conn,uid,cid),
+        "mileage":mileage_points(conn,uid,cid),"fuelCycles":advanced.fuel_cycles(conn,uid,cid),
         "serviceCount":counts[0],"diagCount":counts[1]},
         "history":[{"kind":k,"date":short(stamp,10),"title":short(title,200),"detail":short(re.sub(r"</?(?:b|i|code)>","",str(detail or "")),700),
                     "amount":amount,"currency":currency,"mileage":mileage(km)} for k,stamp,title,detail,amount,currency,km in history],
@@ -161,6 +186,9 @@ def perform(conn,uid,data):
         requested=data.get("car")
         if requested is not None and (type(requested) is not int or not 0<requested<2**53):
             raise ValueError("Автомобиль не найден.")
+        # A single read transaction keeps all counts, history and charts consistent
+        # even if a Telegram chat writes to the same database concurrently.
+        conn.execute("BEGIN")
         result=snapshot(conn,uid,requested)
         if requested is not None and result["selected"] is None:
             raise ValueError("Автомобиль не найден.")
@@ -181,14 +209,19 @@ def perform(conn,uid,data):
         if old is not None and km<old:
             raise ValueError("Новый пробег меньше текущего. Для исправления открой редактирование в чате.")
         conn.execute("UPDATE cars SET mileage=? WHERE user_id=? AND id=?",(str(km),uid,cid))
+        day=datetime.now(timezone.utc).date().isoformat()
+        conn.execute("""INSERT INTO miniapp_mileage(uid,car_id,day,km) VALUES(?,?,?,?)
+            ON CONFLICT(uid,car_id,day) DO UPDATE SET km=MAX(km,excluded.km)""",(uid,cid,day,km))
     else:
         op=data.get("operation")
         if not isinstance(op,str) or not re.fullmatch(r"[0-9a-f]{32}",op):
             raise ValueError("Повтори действие через форму.")
-        previous=conn.execute("SELECT action,car_id FROM miniapp_ops WHERE uid=? AND op_id=?",(uid,op)).fetchone()
+        fields=("title","mileage","date","amount","currency","details") if action=="service" else ("title","mileage","date")
+        fingerprint=hashlib.sha256(json.dumps({key:data.get(key,"") for key in fields},sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+        previous=conn.execute("SELECT action,car_id,payload_hash FROM miniapp_ops WHERE uid=? AND op_id=?",(uid,op)).fetchone()
         if previous:
-            if tuple(previous)!=(action,cid):
-                raise ValueError("Повтори действие через форму.")
+            if tuple(previous)[:2]!=(action,cid) or (previous[2] is not None and not hmac.compare_digest(previous[2],fingerprint)):
+                raise ValueError("Эта операция уже использована. Проверь историю и открой новую форму.")
             return snapshot(conn,uid,cid)
         title=text_field(data.get("title",""),75 if action=="plan" else 120,True)
         km=int_field(data.get("mileage"))
@@ -222,7 +255,7 @@ def perform(conn,uid,data):
                 raise ValueError("Максимум 20 активных напоминаний на автомобиль.")
             conn.execute("INSERT INTO maintenance_tasks(car_id,title,due,km,created_at) VALUES(?,?,?,?,?)",
                          (cid,title,due,km,datetime.now().isoformat(timespec="seconds")))
-        conn.execute("INSERT INTO miniapp_ops VALUES(?,?,?,?,?)",(uid,op,action,cid,int(time.time())))
+        conn.execute("INSERT INTO miniapp_ops(uid,op_id,action,car_id,created,payload_hash) VALUES(?,?,?,?,?,?)",(uid,op,action,cid,int(time.time()),fingerprint))
         conn.execute("DELETE FROM miniapp_ops WHERE created<?",(int(time.time())-86400*7,))
     return snapshot(conn,uid,cid)
 
@@ -231,22 +264,20 @@ def make_app(token,db_factory):
     gate=asyncio.Semaphore(2)
     global_count=[0,0]
     user_counts={}
+    workers=set()
+    def throttled(seconds):
+        return web.json_response({"error":"Слишком много запросов. Повтори немного позже."},status=429,
+                                 headers={"Retry-After":str(max(1,seconds))})
     @web.middleware
     async def safeguards(request,handler):
-        # Never allow unbounded body or DB/CPU work from anonymous requests.
-        tick=int(time.monotonic()//60)
-        if global_count[0]!=tick:
-            global_count[:]=[tick,0];user_counts.clear()
-        if global_count[1]>=180:
-            response=web.json_response({"error":"Слишком много запросов. Повтори через минуту."},status=429)
-        else:
-            global_count[1]+=1
-            try:
-                response=await handler(request)
-            except web.HTTPException as exc:
-                response=exc
-            except Exception:
-                response=web.json_response({"error":"Гараж временно недоступен. Повтори позже."},status=503)
+        try:
+            response=await handler(request)
+        except web.HTTPException as exc:
+            response=exc
+        except Exception as exc:
+            # Do not log request content, signed initData or user data.
+            log.warning("Garage request failed: %s",type(exc).__name__)
+            response=web.json_response({"error":"Гараж временно недоступен. Повтори позже."},status=503)
         response.headers.update({
             "Cache-Control":"no-store", "X-Content-Type-Options":"nosniff", "Referrer-Policy":"no-referrer",
             "Content-Security-Policy":"default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org",
@@ -271,17 +302,36 @@ def make_app(token,db_factory):
             uid=validate_init_data(data.get("initData"),token)
         except (ValueError,TypeError,UnicodeError,asyncio.TimeoutError):
             return web.json_response({"error":"Открой приложение заново через Telegram."},status=401)
-        if user_counts.get(uid,0)>=30 or gate.locked():
-            return web.json_response({"error":"Слишком много запросов. Повтори немного позже."},status=429)
+        # Static resources and unauthenticated traffic cannot spend the shared
+        # authenticated work budget. No trust in arbitrary forwarded IP headers.
+        tick=int(time.monotonic()//60)
+        if global_count[0]!=tick:
+            global_count[:]=[tick,0];user_counts.clear()
+        wait=60-int(time.monotonic())%60
+        if user_counts.get(uid,0)>=30 or global_count[1]>=240:
+            return throttled(wait)
+        if gate.locked():
+            return throttled(2)
+        await gate.acquire()
         user_counts[uid]=user_counts.get(uid,0)+1
-        async with gate:
-            def work():
-                with db_factory() as conn:
-                    return perform(conn,uid,data)
-            try:
-                result=await asyncio.to_thread(work)
-            except ValueError as exc:
-                return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
+        global_count[1]+=1
+        def work():
+            with db_factory() as conn:
+                return perform(conn,uid,data)
+        # A disconnected client must not release a slot while its SQLite thread
+        # is still running. Keep the worker alive until commit/rollback completes.
+        task=asyncio.create_task(asyncio.to_thread(work))
+        workers.add(task)
+        def finished(done):
+            workers.discard(done)
+            gate.release()
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        try:
+            result=await asyncio.shield(task)
+        except ValueError as exc:
+            return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
         return web.json_response(result)
 
     for path in ("/app","/app/","/app/style.css","/app/app.js"):
