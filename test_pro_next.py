@@ -41,7 +41,6 @@ class NextTests(unittest.IsolatedAsyncioTestCase):
         self.root=Path(temp.name)
         env=patch.object(m,"DB_PATH",self.root/"test.db")
         env.start(); self.addCleanup(env.stop)
-        self.addCleanup(patch.stopall)
         m.init_db();m.init_db()
         with m.db() as conn:
             conn.execute("INSERT INTO cars(id,user_id,name,make,model,mileage,created_at) VALUES(1,1,'My car','Toyota','Yaris','10000','test')")

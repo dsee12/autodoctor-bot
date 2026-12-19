@@ -20,11 +20,11 @@ async function request(action, params={}){
   return result;
 }
 async function load(params={},action="view"){
-  if(busy||!initData)return;
+  if(busy||!initData||$("edit-dialog").open)return;
   busy=true;$("refresh").disabled=true;
   status("Обновляю данные…");
   try{model=await request(action,params);render();status("");}
-  catch(e){status(e.message||"Не удалось загрузить гараж.",true);}
+  catch(e){if(model)render();status(e.message||"Не удалось загрузить гараж.",true);}
   finally{busy=false;$("refresh").disabled=false;}
 }
 function selectTab(name){
