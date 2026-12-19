@@ -313,3 +313,22 @@ def finish_delivery(conn, job, uid, status):
     conn.execute("UPDATE broadcast_deliveries SET status=? WHERE job=? AND uid=? AND status='sending'",
                  (status,job,uid))
     complete_job(conn,job)
+
+
+def parse_estimate_budget(text):
+    """Optional integer contingency percentage explicitly supplied by the user."""
+    tokens=(text or "").split()
+    reserve=0
+    if len(tokens)==4:
+        if not re.fullmatch(r"(?:[0-9]|[1-9][0-9]|100)%",tokens[-1]):
+            raise ValueError("reserve")
+        reserve=int(tokens.pop()[:-1])
+    currency,parts,labor=parse_estimate(" ".join(tokens))
+    return currency,parts,labor,reserve
+
+
+def budget_with_reserve(total,reserve):
+    if not isinstance(reserve,int) or isinstance(reserve,bool) or not 0<=reserve<=100:
+        raise ValueError("reserve")
+    # Round up to the nearest minor unit, using integers only.
+    return tuple((amount*(100+reserve)+99)//100 for amount in total)
