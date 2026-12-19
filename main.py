@@ -855,7 +855,7 @@ def history_page(user_id: int, page: int = 0):
             UNION ALL
             SELECT 's',s.id,s.date,s.title,c.make,c.model,c.name FROM service_records s
             JOIN cars c ON c.id=s.car_id WHERE s.user_id=? AND c.user_id=?
-            ORDER BY stamp DESC,id DESC,kind LIMIT ? OFFSET ?""",
+            ORDER BY 3 DESC,2 DESC,1 LIMIT ? OFFSET ?""",
             (user_id,) * 4 + (HISTORY_PAGE_SIZE, page * HISTORY_PAGE_SIZE)).fetchall()
     return rows, total, page, last
 
