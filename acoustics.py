@@ -4,6 +4,7 @@ Labels are owner-reported repairs, not verified expert ground truth."""
 import json
 import math
 import time
+from sound_diagnostics import checked_profile, patterns, contexts, NAMES
 
 LABELS={
     "belt":"Ремень / ролики",
@@ -47,6 +48,9 @@ def safe_features(features):
         result[key]=round(value,3)
     if abs(result["low"]+result["mid"]+result["high"]-100)>0.3:
         return None
+    profile=checked_profile(features.get("profile"))
+    if profile:
+        result["profile"]=profile
     return result
 
 
@@ -139,3 +143,49 @@ def aggregate(conn):
       JOIN diagnostics d ON d.id=s.diagnosis_id JOIN repair_feedback f ON f.diagnosis_id=d.id
       WHERE f.outcome='fixed' AND f.uid=d.user_id GROUP BY s.label""").fetchall()
     return [(label,records,owners) for label,records,owners in rows if label in LABELS and owners>=5]
+
+
+def personal_repair_match(conn,uid,cid,features,symptoms):
+    """Only private, recent owner-reported cases from THIS car.
+    Require comparable observed circumstances and acoustic patterns.
+    No pooled training, confidence percentages, or extrapolation to other cars."""
+    current=safe_features(features)
+    context=contexts(symptoms)
+    flags=set(patterns(current))
+    if not current or not current.get("profile") or not context or "unclear" in flags:
+        return ""
+    rows=conn.execute("""SELECT d.id,d.created_at,d.symptoms,a.features,f.note
+       FROM diagnostics d JOIN cars c ON c.id=d.car_id AND c.user_id=d.user_id
+       JOIN sound_features a ON a.diagnosis_id=d.id
+       JOIN repair_feedback f ON f.diagnosis_id=d.id AND f.uid=d.user_id
+       WHERE d.user_id=? AND d.car_id=? AND f.outcome='fixed'
+       ORDER BY d.id DESC LIMIT 20""",(uid,cid)).fetchall()
+    for did,stamp,description,raw,note in rows:
+        prior=unpack(raw)
+        if not prior or not prior.get("profile") or contexts(description)!=context:
+            continue
+        if set(patterns(prior))!=flags:
+            continue
+        if max(abs(prior[k]-current[k]) for k in ("low","mid","high"))>12:
+            continue
+        a,b=current["profile"],prior["profile"]
+        if abs(a["tone_hz"]-b["tone_hz"])>max(50,a["tone_hz"]*.20):
+            continue
+        if abs(a["impact_rate"]-b["impact_rate"])>max(.7,a["impact_rate"]*.35):
+            continue
+        return (f"Похожа по выбранным признакам и описанным условиям на твою запись №{did} ({str(stamp)[:10]}), "
+                "где ты отметил устранение проблемы. Посмотри прежний результат ремонта в истории; "
+                "это не подтверждает повторение той же неисправности.")
+    return ""
+
+
+def brief(features):
+    f=safe_features(features)
+    if not f:
+        return ""
+    out=f"Запись {f['duration']:g} с; доли энергии НЧ/СЧ/ВЧ {f['low']:.0f}/{f['mid']:.0f}/{f['high']:.0f}%."
+    if f.get("profile"):
+        out+=" Признаки: "+"; ".join(NAMES[k] for k in patterns(f))+"."
+    if f["stability"]>=.55:
+        out+=f" Устойчивый тон около {f['peak']:.0f} Гц."
+    return out+" Это характеристики записи, не диагноз."
