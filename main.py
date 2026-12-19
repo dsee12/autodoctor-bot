@@ -19,6 +19,7 @@ from datetime import timezone
 from aiogram.types import BufferedInputFile, LabeledPrice, PreCheckoutQuery
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
 import extras
+import advanced
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
 import aiohttp
@@ -194,6 +195,7 @@ def init_db() -> None:
         init_vehicle_knowledge(conn)
         init_features(conn)
         extras.init(conn)
+        advanced.init(conn)
 
 
 def now_iso() -> str:
@@ -542,6 +544,8 @@ CRITICAL_RULES = [
      "Дым, запах гари или бензина"),
     (r"рул\w*.*(заклини|не поворач|не управ|пропал управ)|потер\w*.*управлен",
      "Потеря рулевого управления"),
+    (r"тормоз\w*.*(отказ|не тормозит)|не тормозит|тормоз\w* жидкост\w*.*(теч|утеч)|руль.*(не слуш|не вращ)|мига\w*.*(check engine|чек)|(?:check engine|чек).*мига",
+     "Возможный критический симптом"),
     (r"горит.*(красн\w*.*масленк|красн\w*.*масл)|масленк\w*.*красн|давлени\w* масл\w*.*(низк|пропал)",
      "Возможная потеря давления масла"),
 ]
@@ -837,7 +841,18 @@ def diagnostic_keyboard():
     )
 
 
+AI_GATE = asyncio.Semaphore(2)
+
+
 async def analyze_with_groq(symptoms: str, car, image=None, measurement="") -> Optional[str]:
+    # Keep external requests bounded on the free host. On overload use local text guidance.
+    if AI_GATE.locked():
+        return None
+    async with AI_GATE:
+        return await _analyze_with_groq(symptoms,car,image,measurement)
+
+
+async def _analyze_with_groq(symptoms: str, car, image=None, measurement="") -> Optional[str]:
     """Дополняет текстовую диагностику через Groq; при сбое возвращает None."""
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
@@ -895,7 +910,9 @@ async def analyze_with_groq(symptoms: str, car, image=None, measurement="") -> O
         payload["model"] = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b")
         request["content"] = [
             {"type": "text", "text": request["content"] + "\nОпиши видимые признаки на фото отдельно. "
-             "Если объект неясен, попроси другой ракурс. Не делай выводов о скрытых дефектах."},
+             "Если объект неясен, попроси другой ракурс. Не делай выводов о скрытых дефектах. "
+             "Для панели перечисли только различимые символы, цвета и надписи; не делай вывод о безопасности езды. "
+             "Уточни, остаются ли индикаторы при работающем двигателе. При признаках критического предупреждения рекомендуй безопасную остановку."},
             {"type": "image_url", "image_url": {"url": image}},
         ]
     payload["max_completion_tokens"] = 1500
@@ -909,6 +926,7 @@ async def analyze_with_groq(symptoms: str, car, image=None, measurement="") -> O
             ) as response:
                 if response.status != 200:
                     logger.warning("Groq API вернул HTTP %s", response.status)
+                    note_failure("analysis")
                     return None
                 data = await response.json()
         answer = data["choices"][0]["message"]["content"].strip()
@@ -921,8 +939,9 @@ async def analyze_with_groq(symptoms: str, car, image=None, measurement="") -> O
                 f"{esc(answer)}\n\n"
                 "⚠️ Это справочная оценка по описанию, не окончательный диагноз. "
                 "При опасных симптомах прекрати движение и обратись в сервис.")
-    except Exception:
-        logger.exception("Ошибка обращения к Groq API")
+    except Exception as exc:
+        logger.warning("Ошибка обращения к внешнему анализу (%s)",type(exc).__name__)
+        note_failure("analysis")
         return None
 
 
@@ -1096,7 +1115,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             row = conn.execute("SELECT n FROM daily_usage WHERE uid=? AND kind=? AND day=?",
                                (uid, kind, day)).fetchone()
             n = row[0] if row else 0
-            if n >= limit and not (kind=="text" and extras.spend_bonus(conn,uid)):
+            if n >= limit and not (kind=="text" and (advanced.spend_promo(conn,uid) or extras.spend_bonus(conn,uid))):
                 exhausted = True
             else:
                 conn.execute("""INSERT INTO daily_usage VALUES(?,?,?,1)
@@ -1275,7 +1294,7 @@ async def history_open(callback: CallbackQuery, state: FSMContext):
             text+="\n\n⭐ <b>Отметка владельца о ремонте</b>\n"+extras.OUTCOMES[result["outcome"]]
             if result["note"]:
                 text+="\n"+esc(result["note"])
-        keys.insert(0,[InlineKeyboardButton(text="⭐ Указать результат ремонта",callback_data=f"x:fb:{number}")])
+        keys=feedback_button(int(number)).inline_keyboard+keys
     await send_long(callback.message,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=keys))
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
@@ -1409,7 +1428,7 @@ async def dashboard(message, bot):
         f"💰 Баланс Telegram — {balance}\nПлатежи по журналу — {gross} ⭐\nВозвраты — {refunds} ⭐\n"
         f"После возвратов — {gross-refunds} ⭐\n\n🔍 Записей диагностики — {checks}\n"
         f"Сегодня по лимитам (UTC)\nТекст {usage.get('text',0)} · Звук {usage.get('sound',0)} · Фото {usage.get('photo',0)}\n\nПерсональные лимиты — /limit",
-        reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0"),("📢 Рассылки","broadcast")]), protect_content=True)
+        reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0"),("📢 Рассылки","broadcast")], [("🛡 Состояние /health","health"),("🎁 Промокоды","promos")]), protect_content=True)
 
 
 def get_ticket(number):
@@ -1559,6 +1578,12 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         return await support_home(msg, bot, actor)
     if action == "broadcast":
         return await broadcast_panel(msg,actor,state)
+    if action in ("health","promos"):
+        if actor!=admin_id():
+            return await msg.answer("Доступ закрыт.")
+        if action=="health":
+            return await health_screen(msg)
+        return await msg.answer("🎁 /newpromo 3 20 7 — создать код. /promos — список. /revokepromo 1 — отключить код.",protect_content=True)
     if not re.fullmatch(r"[0-9]{1,12}",val):
         return
     number = int(val)
@@ -1897,8 +1922,10 @@ async def reminders(bot):
             await alert_admin(bot)
             await notify_due(bot)
             await daily_backup()
+            await health_alerts(bot)
         except Exception as exc:
             logger.warning("Проверка ТО (%s)", type(exc).__name__)
+            note_failure("background")
         await asyncio.sleep(300)
 
 
@@ -1958,7 +1985,7 @@ async def my_limits(message: Message, state: FSMContext):
     for kind, consumed, maximum in limits_status(uid):
         lines.append(f"{labels[kind]} — осталось {max(0, maximum-consumed)} из {maximum}")
     lines.append(f"🚗 Гараж — {len(cars_for(uid))} из {allowance(uid, 'cars')}")
-    lines.append(f"🎁 Бонусные текстовые проверки — {bonus_balance(uid)} (после обычного лимита).")
+    lines.append(f"🎁 Бонусные текстовые проверки (приглашения и промокоды) — {bonus_balance(uid)} (после обычного лимита).")
     if personal_limit(uid) is not None:
         lines.append("🎁 Действует персональный лимит.")
     elif expiry(uid) > time.time():
@@ -1995,6 +2022,7 @@ async def backup():
         await asyncio.to_thread(save_backup)
     except Exception as exc:
         logger.error("Ошибка резервной копии платежей (%s)", type(exc).__name__)
+        note_failure("backup")
 
 
 def save_full_backup():
@@ -2031,6 +2059,7 @@ async def daily_backup():
     except Exception as exc:
         # A storage fault must not interrupt diagnostics or payments.
         logger.error("Ошибка ежедневной резервной копии (%s)", type(exc).__name__)
+        note_failure("backup")
 
 
 @router.message(Command("terms", "buy"))
@@ -2255,6 +2284,7 @@ async def help_handler(message: Message, state: FSMContext):
         "/obd — коды ошибок со сканера.\n/limits — остаток проверок на сегодня.\n/cancel — отменить текущее действие.\n"
         "🚘 Инструменты — смета, отчёт для мастера, топливо, паспорт, результаты ремонта, приглашения и новости.\n"
         "🚨 Помощь в дороге — общие рекомендации и информация для диспетчера.\n"
+        "🧰 Расширенные инструменты: статистика, индикаторы, VIN, запрос по деталям, чек-листы, поиск и промокоды. /english — английский справочник.\n"
         "Каждый пользователь видит только свои данные.",
         reply_markup=main_keyboard(),
     )
@@ -2751,16 +2781,19 @@ def extras_menu():
         [("⛽ Топливо", "fuel"), ("📋 Паспорт авто", "passport")],
         [("🚨 Помощь в дороге", "road"), ("🎁 Пригласить друга", "referral")],
         [("⭐ Что помогло", "feedback"), ("📢 Новости", "news")],
+        [("🧰 Расширенные инструменты", "advanced")],
     )
 
 
 def feedback_button(diag_id):
-    return extra_keys([("⭐ Указать результат ремонта", f"fb:{diag_id}")])
+    keys=extra_keys([("⭐ Указать результат ремонта", f"fb:{diag_id}")]).inline_keyboard
+    keys.append([InlineKeyboardButton(text=str(n)+" ★",callback_data=f"v3:rate:{diag_id}:{n}") for n in range(1,6)])
+    return InlineKeyboardMarkup(inline_keyboard=keys)
 
 
 def bonus_balance(uid):
     with db() as conn:
-        return extras.bonus_balance(conn, uid)
+        return extras.bonus_balance(conn, uid) + advanced.promo_balance(conn, uid)
 
 
 def amount_range(bounds, currency):
@@ -3090,6 +3123,8 @@ async def extra_screen(message,state,bot,uid,key):
         await feedback_list(message,uid)
     elif key=="news":
         await show_news(message,uid)
+    elif key=="advanced":
+        await advanced_screen(message,state,uid,"menu")
 
 
 @router.callback_query(F.data.startswith("x:"))
@@ -3139,7 +3174,7 @@ async def extra_callback(callback,state,bot):
                 extras.cancel_broadcast(conn,uid,int(parts[2]))
             return await broadcast_panel(msg,uid,state)
         return
-    if key in {"menu","report","estimate","fuel","passport","road","road:danger","road:tow","referral","feedback","news"}:
+    if key in {"menu","report","estimate","fuel","passport","road","road:danger","road:tow","referral","feedback","news","advanced"}:
         await state.clear()
         return await extra_screen(msg,state,bot,uid,key)
     if len(parts)==2 and re.fullmatch(r"[0-9]{1,15}",parts[1]):
@@ -3216,6 +3251,342 @@ async def broadcast_worker(bot):
         await asyncio.sleep(delay)
 
 
+# ----- Extended driver tools and owner controls (AutoDoctor 3.0) -----
+class Advanced(StatesGroup):
+    vin = State()
+    promo = State()
+    search = State()
+    parts = State()
+
+
+def advanced_keys(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label,callback_data="v3:"+value) for label,value in row]
+        for row in rows
+    ])
+
+
+def advanced_menu():
+    return advanced_keys(
+        [("📊 Статистика авто","stats"),("⚠️ Индикаторы","lights")],
+        [("🔎 VIN","vin"),("🔧 Запчасти","parts")],
+        [("📋 Чек-листы / Checklists","lists"),("🔍 Поиск истории","search")],
+        [("🎁 Промокод","promo"),("English guide","en")],
+        [("← Инструменты","back")])
+
+
+def note_failure(kind):
+    try:
+        with db() as conn:
+            advanced.log_failure(conn,kind)
+    except Exception:
+        logger.warning("Не удалось записать счётчик ошибки")
+
+
+def bar(value, maximum):
+    if maximum<=0 or value<=0:
+        return "—"
+    return "▰"*max(1,min(10,(value*10+maximum-1)//maximum))
+
+
+async def car_stats(message,uid):
+    car=selected_car(uid)
+    if not car:
+        return await message.answer("Сначала добавь автомобиль в гараж.",reply_markup=main_keyboard())
+    with db() as conn:
+        months,costs=advanced.cost_history(conn,uid,car["id"])
+        cycles=advanced.fuel_cycles(conn,uid,car["id"])
+        mileage=advanced.mileage_history(conn,uid,car["id"])
+    lines=["📊 <b>Статистика · "+esc(car_label(car))+"</b>","Расходы за 6 календарных месяцев (по записанным суммам)."]
+    if not costs:
+        lines.append("Пока нет записанных расходов за этот период.")
+    for currency,values in sorted(costs.items()):
+        totals=[sum(values.get((month,k),0) for k in ("service","fuel")) for month in months]
+        peak=max(totals)
+        lines.append("\n<b>"+currency+"</b>")
+        for month,amount in zip(months,totals):
+            lines.append(f"{month} {bar(amount,peak)} {fmt_cost(amount,currency)}")
+        for part,label in (("service","ТО и ремонт"),("fuel","Топливо")):
+            lines.append(f"{label}: {fmt_cost(sum(values.get((month,part),0) for month in months),currency)}")
+    if mileage:
+        lines.append("\n<b>Записанный пробег</b>")
+        base=mileage[0][1]
+        peak=max(0,max(km-base for _,km in mileage))
+        for date,km in mileage:
+            lines.append(f"{esc(date)} · {fmt_km(str(km))} {bar(max(0,km-base),peak)}")
+        if any(b[1]<a[1] for a,b in zip(mileage,mileage[1:])):
+            lines.append("⚠️ Записи пробега не последовательны; проверь их.")
+    if cycles:
+        peak=max(int(amount*10) for _,amount in cycles)
+        lines.append("\n<b>Расход между полными баками</b>")
+        for km,amount in cycles:
+            lines.append(f"{km:,} км · {bar(int(amount*10),peak)} {amount:.1f} л/100 км".replace(","," ").replace(".",","))
+        lines.append("Показаны только завершённые циклы; пропущенные заправки искажают результат.")
+    else:
+        lines.append("\nДля расхода топлива нужны минимум две полные заправки с разным пробегом.")
+    await message.answer("\n".join(lines),reply_markup=advanced_keys([("← Инструменты","back")]))
+
+
+async def indicator_screen(message,state,uid,key):
+    if key in ("lights","enlights"):
+        en=key=="enlights"
+        prefix="enlight:" if en else "light:"
+        keys=[[(data[1] if en else data[0],prefix+k)] for k,data in advanced.INDICATORS.items()]
+        if not en:
+            keys.append([("📸 Сфотографировать панель","panelphoto")])
+        keys.append([("English guide" if en else "← Инструменты","en" if en else "back")])
+        return await message.answer("Select the warning symbol. Check the vehicle handbook; a message cannot establish whether driving is safe." if en else
+            "⚠️ <b>Индикаторы приборной панели</b>\nВыбери символ. Значения зависят от модели и режима работы двигателя; сверяйся с руководством. Бот не подтверждает безопасность движения.",reply_markup=advanced_keys(*keys))
+    if key=="panelphoto":
+        car=selected_car(uid)
+        if not car:
+            return await message.answer("Сначала добавь автомобиль в гараж.",reply_markup=main_keyboard())
+        await state.set_state(Diagnosis.media)
+        await state.update_data(car_id=car["id"],mode=BTN_PHOTO,photo_ok=True,symptoms="Фото приборной панели: определить видимые индикаторы, их цвет и надписи.")
+        return await message.answer("📸 Снимай только на безопасной стоянке. Отправь чёткое фото панели без VIN, номеров и лиц. Можно указать, какие символы остаются после запуска.\n"
+            "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису. Действует обычный лимит фото. Если распознавание недоступно, выбери символ вручную.",reply_markup=flow_keyboard())
+    if key.startswith(("light:","enlight:")):
+        en=key.startswith("enlight:")
+        info=advanced.INDICATORS.get(key.split(":",1)[1])
+        if info:
+            return await message.answer(f"<b>{info[1] if en else info[0]}</b>\n\n{info[3] if en else info[2]}",reply_markup=advanced_keys([("Back" if en else "← Все индикаторы","enlights" if en else "lights")]))
+
+
+async def checklist_screen(message,key):
+    if key in ("lists","enlists"):
+        en=key=="enlists"
+        return await message.answer("Driver checklists" if en else "📋 <b>Чек-листы водителя</b>",
+            reply_markup=advanced_keys(*[[(v[1] if en else v[0],("enlist:" if en else "list:")+k)] for k,v in advanced.CHECKLISTS.items()],
+                                       [("Back","en" if en else "back")]))
+    en=key.startswith("enlist:")
+    item=advanced.CHECKLISTS.get(key.split(":",1)[1])
+    if item:
+        lines=[f"📋 <b>{item[1] if en else item[0]}</b>",""] + [f"□ {esc(pair[1] if en else pair[0])}" for pair in item[2]]
+        await message.answer("\n".join(lines),reply_markup=advanced_keys([("Back" if en else "← Чек-листы","enlists" if en else "lists")]))
+
+
+async def advanced_screen(message,state,uid,key):
+    await state.clear()
+    if key=="menu":
+        return await message.answer("🧰 <b>Расширенные инструменты</b>",reply_markup=advanced_menu())
+    if key=="back":
+        return await message.answer("🚘 <b>Инструменты АвтоДоктора</b>",reply_markup=extras_menu())
+    if key=="stats":
+        return await car_stats(message,uid)
+    if key in ("lights","enlights","panelphoto") or key.startswith(("light:","enlight:")):
+        return await indicator_screen(message,state,uid,key)
+    if key in ("lists","enlists") or key.startswith(("list:","enlist:")):
+        return await checklist_screen(message,key)
+    if key=="en":
+        return await message.answer("AutoDoctor · English reference\n\nEnglish is available for warning-light guidance and driver checklists. The garage, diagnosis and subscriptions currently use Russian. The guidance is preliminary, not a roadworthiness assessment.",
+            reply_markup=advanced_keys([("Warning lights","enlights"),("Driver checklists","enlists")],[("Русское меню","back")]))
+    if key=="vin":
+        await state.set_state(Advanced.vin)
+        return await message.answer("🔎 <b>Расшифровка VIN</b>\nВведи 17 латинских букв и цифр. Отправляя VIN, ты соглашаешься передать его в открытый сервис NHTSA vPIC (США). Бот не сохраняет VIN в своей базе и не отправляет Telegram ID. "
+            "Охват преимущественно США; другие рынки могут не распознаться. Это не проверка угона, ДТП, залога, пробега или истории. До 5 запросов в сутки.",reply_markup=flow_keyboard())
+    if key in ("parts","search"):
+        car=selected_car(uid)
+        if not car:
+            return await message.answer("Сначала добавь автомобиль в гараж.",reply_markup=main_keyboard())
+        await state.set_state(Advanced.parts if key=="parts" else Advanced.search)
+        await state.update_data(advanced_car=car["id"])
+        return await message.answer(("🔧 Какая деталь нужна? Напиши название и, если знаешь, артикул. Подготовлю запрос продавцу по выбранной машине, без выдуманных артикулов и цен." if key=="parts" else
+            "🔍 Введи слово или фразу для поиска в последних 500 записях диагностики и обслуживания выбранного автомобиля."),reply_markup=flow_keyboard())
+    if key=="promo":
+        await state.set_state(Advanced.promo)
+        return await message.answer("🎁 Введи промокод. Бонусные текстовые проверки расходуются после обычного дневного лимита; подписку не меняют.",reply_markup=flow_keyboard())
+
+
+@router.message(Command("tools","stats","lights","vin","parts","checklist","season","trip","search","promo","english"))
+async def advanced_command(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    command=(message.text or "").split()[0].split("@")[0].lstrip("/").lower()
+    key={"tools":"menu","checklist":"lists","season":"lists","trip":"list:trip","english":"en"}.get(command,command)
+    await advanced_screen(message,state,uid,key)
+
+
+@router.message(Advanced.vin,F.text,NOT_MENU)
+async def vin_input(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    try:
+        vin=advanced.normalize_vin(message.text)
+    except ValueError:
+        return await message.answer("VIN должен содержать 17 латинских букв и цифр без I, O и Q. Проверь ввод или /cancel.")
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        allowed=advanced.rate_tool(conn,uid,"vin",5)
+    if not allowed:
+        await state.clear()
+        return await message.answer("Лимит VIN-запросов на сегодня (UTC) исчерпан.",reply_markup=main_keyboard())
+    await state.clear()
+    await message.answer("🔎 Запрашиваю доступные сведения…")
+    result=await advanced.decode_vin(vin)
+    if result is None:
+        note_failure("vin")
+        return await message.answer("Источник VIN сейчас недоступен. Повтори позже. Данные не получены.",reply_markup=advanced_keys([("← Инструменты","back")]))
+    fields,complete=result
+    lines=["🔎 <b>Данные NHTSA vPIC</b>"]+[f"{esc(k)}: {esc(v)}" for k,v in fields]
+    if not fields:
+        lines.append("Источник не вернул сведений об автомобиле.")
+    if not complete:
+        lines.append("⚠️ Источник сообщил ошибку или частичное распознавание. Не считай эти поля подтверждёнными.")
+    lines.append("Охват ограничен; сверь данные с документами и каталогом производителя. Не является отчётом об истории.")
+    await message.answer("\n".join(lines),reply_markup=advanced_keys([("← Инструменты","back")]))
+
+
+@router.message(Advanced.parts,F.text,NOT_MENU)
+async def parts_input(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    car=get_car(uid,(await state.get_data()).get("advanced_car",0))
+    if not car:
+        await state.clear()
+        return await message.answer("Автомобиль больше недоступен.")
+    detail=clean(message.text,180)
+    if len(detail)<2:
+        return await message.answer("Укажи название детали.")
+    await state.clear()
+    await message.answer("🔧 <b>Запрос для магазина / сервиса</b>\n\n"+car_details(car)+"\nДеталь или артикул со слов владельца: "+esc(detail)+
+        "\n\nПрошу подтвердить оригинальный номер и аналоги по каталогу производителя, учитывать двигатель, год, комплектацию и рынок. Уточнить размеры, сторону установки, гарантию и стоимость. VIN передам продавцу лично при необходимости.\n\n"
+        "Бот не проверил совместимость и наличие детали. Не заказывай её без подтверждения по каталогу.",reply_markup=advanced_keys([("Новый запрос","parts"),("← Инструменты","back")]))
+
+
+@router.message(Advanced.search,F.text,NOT_MENU)
+async def search_input(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    car=get_car(uid,(await state.get_data()).get("advanced_car",0))
+    if not car:
+        await state.clear()
+        return await message.answer("Автомобиль больше недоступен.")
+    query=clean(message.text,80)
+    if len(query)<2:
+        return await message.answer("Введи минимум два символа.")
+    with db() as conn:
+        rows=advanced.search_history(conn,uid,car["id"],query)
+    await state.clear()
+    lines=["🔍 <b>Результаты · "+esc(car_label(car))+"</b>"]
+    keys=[]
+    for kind,rid,date,summary in rows:
+        lines.append(f"{'🔍' if kind=='d' else '🛠'} №{rid} · {esc((date or '')[:10])}: {esc(summary[:110])}")
+        keys.append([InlineKeyboardButton(text=f"Открыть {'диагностику' if kind=='d' else 'ТО'} №{rid}",callback_data=f"hist:{kind}:{rid}:0")])
+    if not rows:
+        lines.append("Совпадений не найдено.")
+    keys.append([InlineKeyboardButton(text="Новый поиск",callback_data="v3:search")])
+    await message.answer("\n".join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=keys))
+
+
+@router.message(Advanced.promo,F.text,NOT_MENU)
+async def promo_input(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        allowed=advanced.rate_tool(conn,uid,"promo",10)
+        result,credits=advanced.redeem_promo(conn,uid,message.text) if allowed else ("limit",0)
+    if result=="ok":
+        await state.clear()
+        return await message.answer(f"✅ Начислено {credits} бонусных текстовых проверок.",reply_markup=main_keyboard())
+    await message.answer({"limit":"Слишком много попыток сегодня (UTC).","claimed":"Этот промокод уже использован тобой.","invalid":"Промокод недействителен, истёк или закончились активации."}[result])
+
+
+@router.callback_query(F.data.startswith("v3:"))
+async def advanced_callback(callback,state):
+    uid=private_uid(callback.message,callback.from_user)
+    if not uid:
+        return await callback.answer("Доступ закрыт.",show_alert=True)
+    key=callback.data[3:]
+    if key.startswith("rate:"):
+        parts=key.split(":")
+        if len(parts)!=3 or not re.fullmatch(r"[0-9]{1,15}",parts[1]) or parts[2] not in "12345" or len(parts[2])!=1:
+            return await callback.answer("Кнопка устарела.",show_alert=True)
+        with db() as conn:
+            ok=advanced.set_rating(conn,uid,int(parts[1]),int(parts[2]))
+        return await callback.answer("Спасибо! Оценка сохранена." if ok else "Обращение не найдено.",show_alert=True)
+    await callback.answer()
+    await advanced_screen(callback.message,state,uid,key)
+
+
+@router.message(Command("newpromo","promos","revokepromo","health"))
+async def owner_tools(message,state):
+    uid=private_uid(message)
+    if not uid or uid!=admin_id():
+        return await message.answer("Доступ закрыт.")
+    await state.clear()
+    args=(message.text or "").split()
+    command=args[0].split("@")[0].lstrip("/").lower()
+    if command=="newpromo":
+        if len(args)!=4 or not all(re.fullmatch(r"[0-9]{1,4}",v) for v in args[1:]):
+            return await message.answer("Формат: /newpromo 3 20 7 — бонусы (1–20), активации (1–1000), срок в днях (1–90).")
+        try:
+            with db() as conn:
+                pid,code=advanced.create_promo(conn,*map(int,args[1:]))
+        except ValueError:
+            return await message.answer("Проверь допустимые диапазоны команды.")
+        return await message.answer(f"✅ Промокод №{pid}: <code>{code}</code>\n{args[1]} бонусов, до {args[2]} активаций, {args[3]} дней. Сохрани код: позже он не отображается. Отозвать новые активации: /revokepromo {pid}.",protect_content=True)
+    if command=="revokepromo":
+        if len(args)!=2 or not re.fullmatch(r"[0-9]{1,15}",args[1]):
+            return await message.answer("Укажи номер: /revokepromo 1")
+        with db() as conn:
+            ok=conn.execute("UPDATE promo_codes SET enabled=0 WHERE id=? AND enabled=1",(int(args[1]),)).rowcount
+        return await message.answer("Промокод отключён. Уже выданные бонусы сохраняются." if ok else "Активный промокод не найден.")
+    if command=="promos":
+        with db() as conn:
+            rows=conn.execute("""SELECT p.id,p.credits,p.capacity,p.expires,p.enabled,COUNT(c.uid)
+              FROM promo_codes p LEFT JOIN promo_claims c ON c.promo_id=p.id GROUP BY p.id ORDER BY p.id DESC LIMIT 20""").fetchall()
+        lines=["🎁 <b>Последние промокоды</b>"]
+        for pid,credits,capacity,end,enabled,count in rows:
+            status="активен" if enabled and end>time.time() and count<capacity else "закрыт"
+            lines.append(f"№{pid}: {credits} бонусов · {count}/{capacity} · до {datetime.fromtimestamp(end,timezone.utc).date()} UTC · {status}")
+        lines.append("/newpromo — создать; /revokepromo — отключить.")
+        return await message.answer("\n".join(lines),protect_content=True)
+    return await health_screen(message)
+
+
+async def health_screen(message):
+    with db() as conn:
+        failures=dict(conn.execute("SELECT kind,failures FROM operation_health WHERE day=?",(advanced.day(),)))
+        ratings=conn.execute("SELECT COUNT(*),AVG(score) FROM diagnosis_ratings").fetchone()
+        checks=conn.execute("SELECT COUNT(DISTINCT user_id) FROM diagnostics WHERE substr(created_at,1,10)=?",(advanced.day(),)).fetchone()[0]
+        rewards=conn.execute("SELECT COUNT(*) FROM referral_invites WHERE outcome=1").fetchone()[0]
+        promo=conn.execute("SELECT COUNT(*) FROM promo_claims").fetchone()[0]
+    root=DB_PATH.resolve().parent/".autodoctor_backups"
+    snapshots=sorted(root.glob("snapshot-????-??-??.db"),reverse=True)
+    last=snapshots[0].stem.removeprefix("snapshot-") if snapshots else "нет"
+    import shutil
+    free=shutil.disk_usage(DB_PATH.resolve().parent).free//(1024*1024)
+    labels={"analysis":"Диагностика (внешний сервис)","backup":"Копирование базы","handler":"Обработка событий","vin":"VIN-сервис","background":"Фоновые задачи"}
+    lines=["🛡 <b>Работоспособность и качество</b>",f"Бот отвечает · место на диске {free} МБ",f"Последний локальный снимок БД: {last}",
+           f"Пользователей с диагностиками сегодня: {checks}",f"Оценок: {ratings[0]} · средняя: {ratings[1]:.2f}/5" if ratings[0] else "Оценок пока нет",
+           f"Реферальных наград: {rewards} · активаций промокодов: {promo}","Ошибки сегодня (UTC):"]
+    lines.extend(f"• {label}: {failures.get(k,0)}" for k,label in labels.items())
+    lines.append("Это внутренние метрики; если хост выключен, бот не может отправить уведомление сам. Резервные копии локальные.")
+    await message.answer("\n".join(lines),reply_markup=admin_keys(HOME),protect_content=True)
+
+
+async def health_alerts(bot):
+    owner=admin_id()
+    if not owner:
+        return
+    now=int(time.time())
+    with db() as conn:
+        rows=advanced.notice_candidates(conn,now)
+    for kind,count,date in rows:
+        try:
+            await bot.send_message(owner,f"⚠️ АвтоДоктор: повторяющиеся сбои ({kind}, {count} за сегодня). Подробности — /health.",protect_content=True)
+        except Exception:
+            return
+        with db() as conn:
+            advanced.record_notice(conn,kind,count,date,now)
+
+
 @router.callback_query()
 async def stale_button(callback: CallbackQuery):
     await callback.answer("Кнопка устарела. Открой нужный раздел заново.", show_alert=True)
@@ -3236,6 +3607,7 @@ async def fallback(message: Message, state: FSMContext):
 @router.error()
 async def on_error(event: ErrorEvent):
     logger.error("Ошибка обработки события (%s)", type(event.exception).__name__)
+    note_failure("handler")
     update = event.update
     target = update.message or (update.callback_query.message if update.callback_query else None)
     if target:
@@ -3265,6 +3637,15 @@ async def main():
         BotCommand(command="limits", description="Остаток проверок на сегодня"),
         BotCommand(command="history", description="История автомобилей"),
         BotCommand(command="more", description="Дополнительные инструменты"),
+        BotCommand(command="tools", description="Расширенные инструменты"),
+        BotCommand(command="stats", description="Статистика расходов"),
+        BotCommand(command="lights", description="Индикаторы приборной панели"),
+        BotCommand(command="vin", description="Расшифровка VIN (NHTSA)"),
+        BotCommand(command="parts", description="Запрос по запчастям"),
+        BotCommand(command="checklist", description="Чек-листы водителя"),
+        BotCommand(command="search", description="Поиск по истории"),
+        BotCommand(command="promo", description="Активировать промокод"),
+        BotCommand(command="english", description="English reference guides"),
         BotCommand(command="road", description="Помощь в дороге"),
         BotCommand(command="fuel", description="Учёт топлива"),
         BotCommand(command="passport", description="Паспорт автомобиля"),
