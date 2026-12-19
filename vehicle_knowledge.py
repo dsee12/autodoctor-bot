@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 from diagnostic_flow import identity, BRANDS
+from vehicle_reference import MANUAL_ROWS as EXTRA_MANUAL_ROWS, MANUAL_PATTERNS as EXTRA_MANUAL_PATTERNS
 
 
 def _norm(value: Any) -> str:
@@ -83,12 +84,12 @@ _MANUAL_PATTERNS={
 }
 
 def seed_manual_guidance(conn):
-    for make,model,y1,y2,market,topic,symptoms,summary,checks,title,url in _MANUAL_ROWS:
+    for make,model,y1,y2,market,topic,symptoms,summary,checks,title,url in (*_MANUAL_ROWS,*EXTRA_MANUAL_ROWS):
         conn.execute("""INSERT INTO vehicle_issues
             (make,model,year_from,year_to,market,component,symptoms,known_issue,checks,evidence_type,source_title,source_url,confidence)
             SELECT ?,?,?,?,?,?,?,?,?, 'manual',?,?, 'reference_only'
-            WHERE NOT EXISTS(SELECT 1 FROM vehicle_issues WHERE make=? AND model=? AND component=? AND evidence_type='manual' AND source_url=?)""",
-            (make,model,y1,y2,market,topic,symptoms,summary,checks,title,url,make,model,topic,url))
+            WHERE NOT EXISTS(SELECT 1 FROM vehicle_issues WHERE make=? AND model=? AND component=? AND evidence_type='manual' AND source_url=? AND year_from=? AND year_to=?)""",
+            (make,model,y1,y2,market,topic,symptoms,summary,checks,title,url,make,model,topic,url,y1,y2))
 
 # Словари понятий помогают сопоставлять русское описание водителя
 # с немецкими формулировками официальных кампаний KBA.
@@ -132,9 +133,10 @@ def find_vehicle_issues(
         return []
 
     year_text = str(car["year"] or "").strip()
-    year_match = re.search(r"\d{4}", year_text)
+    year_match = re.fullmatch(r"(?:19|20)\d{2}", year_text)
     year = int(year_match.group()) if year_match else None
     engine = _norm(car["engine"])
+    transmission = _norm(car["transmission"]) if "transmission" in car.keys() else ""
     symptom_words = _search_terms(symptoms)
     rows: list[dict] = []
 
@@ -170,10 +172,12 @@ def find_vehicle_issues(
                 continue
         if item["engine"] and (not engine or _norm(item["engine"]) != engine):
             continue
+        if item["transmission"] and (not transmission or _norm(item["transmission"]) != transmission):
+            continue
         # Curated repair-guide entries require their specific symptom pattern;
         # broad words ("engine", "oil") must not surface unrelated procedures.
         if item["evidence_type"]=="manual":
-            pattern=_MANUAL_PATTERNS.get(item["component"])
+            pattern=EXTRA_MANUAL_PATTERNS.get(item["component"],_MANUAL_PATTERNS.get(item["component"]))
             if not pattern or not re.search(pattern,str(symptoms or "").casefold().replace("ё","е")):
                 continue
             item["_score"]=10
@@ -214,6 +218,6 @@ def format_vehicle_issues(issues: list[dict]) -> str:
             f"узел: {item['component']}. Сведения: {item['known_issue']}. "
             f"Признаки: {item['symptoms']}. Возможные причины: {item.get('likely_causes') or 'не указаны'}. "
             f"Проверки: {item.get('checks') or 'не указаны'}. "
-            f"уровень подтверждения: {item['confidence']}."
+            f"уровень подтверждения: {item['confidence']}; сверить поколение, рынок и комплектацию."
         )
     return "\n".join(parts)
