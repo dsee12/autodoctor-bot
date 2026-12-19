@@ -7,6 +7,7 @@ Road safety: https://www.gov.uk/guidance/the-highway-code/breakdowns-and-inciden
 Warning lights: https://www.theaa.com/breakdown-cover/advice/dashboard-warning-lights
 """
 import re
+from vehicle_catalog import EXTRA_BRANDS, canonical_model, unique_model, bare_choices, ALIASES
 
 VAZ_ALIASES={"ваз","vaz","лада","lada","автоваз","avtovaz"}
 BRANDS={
@@ -26,6 +27,7 @@ BRANDS={
     "газ":"ГАЗ","уаз":"УАЗ","uaz":"УАЗ","suzuki":"Suzuki","сузуки":"Suzuki",
     "volvo":"Volvo","вольво":"Volvo","lexus":"Lexus","лексус":"Lexus",
     "land rover":"Land Rover","great wall":"Great Wall","porsche":"Porsche","порше":"Porsche",
+    **EXTRA_BRANDS,
 }
 _PREFIX=re.compile(r"^("+"|".join(re.escape(x) for x in sorted(BRANDS,key=len,reverse=True))+r")(?:\s+|[-‐‑–—]\s*|(?=\d))",re.I)
 _VAZ_MENTION=re.compile(r"(?<!\w)(?:ваз|vaz|лада|lada|автоваз|avtovaz)[\s‐‑–—-]*(?:(?:samara|самара)[\s‐‑–—-]+)?(\d{4,5})(?!\w)",re.I)
@@ -38,7 +40,22 @@ def looks_like_symptom(text):
 
 def ambiguous_vehicle(text):
     matches=list(_VAZ_MENTION.finditer(str(text or "")))
-    return len({m.group(1) for m in matches})>1 or any(re.search(r"\bне\s*$",str(text)[:m.start()],re.I) for m in matches)
+    if len({m.group(1) for m in matches})>1 or any(re.search(r"\bне\s*$",str(text)[:m.start()],re.I) for m in matches):
+        return True
+    raw=" ".join(str(text or "").strip().split())
+    if _PREFIX.match(raw):
+        symptom=_SYMPTOM.search(raw)
+        heading=raw[:symptom.start()] if symptom else raw
+        return bool(re.search(r"\bили\b|\s/\s",heading,re.I))
+    # A model shared by different makes (e.g. Niva, Logan, X50) requires
+    # the user's confirmation of the make, never the active garage car.
+    cut=re.search(r"[,;]|\s[—–]\s",raw)
+    symptom=_SYMPTOM.search(raw)
+    stops=[m.start() for m in (cut,symptom) if m]
+    base=raw[:min(stops) if stops else len(raw)].strip(" ,;:.—–-")
+    year=_YEAR_SUFFIX.fullmatch(base)
+    if year:base=year.group(1)
+    return not base.isdigit() and len(bare_choices(base))>1
 
 
 def key(text):
@@ -53,7 +70,7 @@ def identity(make,model):
         # A family name alone does not identify a specific body/model code.
         m=re.fullmatch(r"(?:samara|самара)[\s‐‑–—-]+(\d{4,5})",value,re.I)
         if m:value=m.group(1)
-    return key(brand),key(value)
+    return key(brand),key(canonical_model(brand,value))
 
 
 def car_identity(car):
@@ -81,14 +98,32 @@ def parse_vehicle(text,vehicle_entry=False):
     if mention:
         rest=" ".join(x.strip(" ,;:.—–-") for x in (raw[:mention.start()],raw[mention.end():]) if x.strip(" ,;:.—–-"))
         return "ВАЗ",mention.group(1),rest
-    if vehicle_entry and re.fullmatch(r"211[345]",raw):return "ВАЗ",raw,""
+    if vehicle_entry:
+        bare_vaz=re.fullmatch(r"(211[345])(?:\s+((?:19|20)\d{2})(?:\s*(?:г\.?|год))?(?:[,;]\s*|\s+)?(.*))?",raw,re.I)
+        if bare_vaz:
+            return "ВАЗ",bare_vaz.group(1)," ".join(x for x in (bare_vaz.group(2),bare_vaz.group(3)) if x)
+
     if vehicle_entry and "|" in raw:
         make,_,rest=raw.partition("|");brand=make.strip();head=rest.strip()
         if not brand or len(brand)>60 or _SYMPTOM.search(brand):return None
         brand=BRANDS.get(brand.casefold(),brand)
     else:
         prefix=_PREFIX.match(raw)
-        if not prefix:return None
+        if not prefix:
+            if not vehicle_entry:return None
+            # Bare full known model (with optional year) only in car-entry context.
+            sep=re.search(r"[,;]|\s[—–]\s",raw)
+            symptom=_SYMPTOM.search(raw)
+            cuts=[m.start() for m in (sep,symptom) if m]
+            stop=min(cuts) if cuts else len(raw)
+            candidate=raw[:stop].strip(" ,;:.—–-")
+            rest=raw[stop:].strip(" ,;:.—–-")
+            year_match=_YEAR_SUFFIX.fullmatch(candidate)
+            base=year_match.group(1) if year_match else candidate
+            found=unique_model(base)
+            if not found:return None
+            brand,model=found
+            return brand,model+(" "+year_match.group(2) if year_match else ""),rest
         brand=BRANDS[prefix.group(1).casefold()];head=raw[prefix.end():].strip()
     if brand=="ВАЗ":
         numeric=re.match(r"(?:(?:samara|самара)[\s‐‑–—-]+)?(\d{4,5})(?!\d|[а-яa-z])",head,re.I)
@@ -102,7 +137,32 @@ def parse_vehicle(text,vehicle_entry=False):
     model=head[:stop].strip(" ,;:.—–-")
     remainder=head[stop:].strip(" ,;:.—–-")
     if not model or len(model)>60 or not re.fullmatch(r"[\w\s.()+‐‑–/-]+",model,re.UNICODE):return None
-    return brand,model,remainder
+    return brand,canonical_model(brand,model),remainder
+
+
+# Year is kept separate from identity; do not strip a numeric model such as
+# Peugeot 2008 or VAZ 2107. Only a known full model followed by a plausible year
+# is split; an explicit "год/г.в." is also accepted for a literal model.
+_YEAR_SUFFIX=re.compile(r"^(.+?)\s+((?:19|20)\d{2})(?:\s*(?:г(?:\.\s*в\.?)?\.?|год(?:а)?(?:\s+выпуска)?))?$",re.I)
+_LEADING_YEAR=re.compile(r"^((?:19|20)\d{2})(?:\s+(?:г(?:\.\s*в\.?)?\.?|год(?:а)?(?:\s+выпуска)?))?(?=$|[\s,;])",re.I)
+
+def vehicle_details(make,model,symptoms):
+    brand=BRANDS.get(str(make or "").strip().casefold(),str(make or "").strip())
+    model=str(model or "").strip()
+    rest=str(symptoms or "").strip()
+    year=""
+    match=_YEAR_SUFFIX.fullmatch(model)
+    if match and 1900<=int(match.group(2))<=2027 and ((brand,key(match.group(1))) in ALIASES or re.search(r"\b(?:год|г\.)",model,re.I)):
+        model,year=match.group(1),match.group(2)
+    elif brand=="ВАЗ" and re.fullmatch(r"\d{4,5}",model):
+        match=_LEADING_YEAR.match(rest)
+        if match and 1900<=int(match.group(1))<=2027 and not re.match(r"[\s,;]*(?:об(?:орот|/мин)|км|руб|гц|миль|вольт)",rest[match.end():],re.I):
+            year=match.group(1)
+            rest=rest[match.end():].strip(" ,;:.—–-")
+    return brand,canonical_model(brand,model),year,rest
+
+def matches_vehicle(car,make,model,year=""):
+    return car_identity(car)==identity(make,model) and (not year or str(car["year"] or "").strip()==year)
 
 
 def extra_critical(text):
