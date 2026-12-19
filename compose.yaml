@@ -1,0 +1,21 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env.deploy
+    environment:
+      DB_PATH: autodoctor.db
+      MEDIA_DIR: autodoctor_media
+    volumes:
+      - ./autodoctor_media:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
