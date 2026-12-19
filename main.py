@@ -17,6 +17,8 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from datetime import timezone
 from aiogram.types import BufferedInputFile, LabeledPrice, PreCheckoutQuery
+from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
+import extras
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
 import aiohttp
@@ -88,7 +90,10 @@ BTN_PLAN = "🔔 Следующее ТО"
 BTN_PLUS = "⭐ PRO"
 BTN_SOUND = "🎙 Звук"
 BTN_PHOTO = "📸 Фото"
+BTN_MORE = "🚘 Инструменты"
+BTN_ROAD = "🚨 Помощь в дороге"
 MENU_BUTTONS = {BTN_CANCEL, "⭐ Плюс", BTN_PLAN, BTN_PLUS, BTN_SOUND, BTN_PHOTO, BTN_GARAGE, BTN_ADD, BTN_SERVICE, BTN_DIAG, BTN_HISTORY, BTN_HELP}
+MENU_BUTTONS.update({BTN_MORE, BTN_ROAD})
 NOT_MENU = ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")  # кнопки меню прерывают любой сценарий
 
 CAR_FIELDS = {
@@ -188,6 +193,7 @@ def init_db() -> None:
         # Отдельная база знаний: не меняет существующие пользовательские записи.
         init_vehicle_knowledge(conn)
         init_features(conn)
+        extras.init(conn)
 
 
 def now_iso() -> str:
@@ -453,6 +459,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_GARAGE), KeyboardButton(text=BTN_ADD)],
             [KeyboardButton(text=BTN_SERVICE), KeyboardButton(text=BTN_PLAN)],
             [KeyboardButton(text=BTN_HISTORY), KeyboardButton(text=BTN_PLUS), KeyboardButton(text=BTN_HELP)],
+            [KeyboardButton(text=BTN_MORE), KeyboardButton(text=BTN_ROAD)],
         ],
         resize_keyboard=True,
     )
@@ -751,8 +758,9 @@ def diagnostic_history(uid, car_id, symptoms):
         with db() as conn:
             if not conn.execute("SELECT 1 FROM cars WHERE id=? AND user_id=?", (car_id, uid)).fetchone():
                 return [], None
-            previous = conn.execute("""SELECT id,symptoms,created_at FROM diagnostics
-                WHERE user_id=? AND car_id=? ORDER BY id DESC LIMIT 30""", (uid, car_id)).fetchall()
+            previous = conn.execute("""SELECT d.id,d.symptoms,d.created_at,f.outcome,f.note FROM diagnostics d
+                LEFT JOIN repair_feedback f ON f.diagnosis_id=d.id AND f.uid=d.user_id
+                WHERE d.user_id=? AND d.car_id=? ORDER BY d.id DESC LIMIT 30""", (uid, car_id)).fetchall()
             services = conn.execute("""SELECT title,details,date FROM service_records
                 WHERE user_id=? AND car_id=? ORDER BY date DESC,id DESC LIMIT 30""", (uid, car_id)).fetchall()
         # If both records specify a code, prefer an exact code match instead of
@@ -812,6 +820,9 @@ def diagnostic_history_note(matches, service):
         last = matches[0]
         lines.append(f"Похожих записей среди последних 30: {len(matches)}. Последняя — "
                      f"{short_history_text(last['created_at'][:10])}: {short_history_text(last['symptoms'])}.")
+        if last["outcome"] in extras.OUTCOMES:
+            lines.append("Отметка владельца по предыдущему ремонту: "+extras.OUTCOMES[last["outcome"]]
+                         + (" · "+short_history_text(last["note"]) if last["note"] else ""))
     if service:
         lines.append(f"Возможная связанная запись обслуживания — {short_history_text(service['date'])}: "
                      f"{short_history_text(service['title'])}.")
@@ -1002,7 +1013,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
     kind = ("photo" if media[2] in photos else "sound") if media else "text"
     day = datetime.now(timezone.utc).date().isoformat()
     limit = allowance(uid, kind)
-    if used(uid, kind, day) >= limit:
+    if used(uid, kind, day) >= limit and not (kind=="text" and bonus_balance(uid)>0):
         await state.clear()
         return await message.answer("Дневной лимит этого вида проверок исчерпан. "
                                     "Обновление в 00:00 UTC. Остатки — /limits, тарифы — /terms.",
@@ -1085,16 +1096,17 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             row = conn.execute("SELECT n FROM daily_usage WHERE uid=? AND kind=? AND day=?",
                                (uid, kind, day)).fetchone()
             n = row[0] if row else 0
-            if n >= limit:
+            if n >= limit and not (kind=="text" and extras.spend_bonus(conn,uid)):
                 exhausted = True
             else:
                 conn.execute("""INSERT INTO daily_usage VALUES(?,?,?,1)
                     ON CONFLICT(uid,kind,day) DO UPDATE SET n=n+1""", (uid, kind, day))
-                conn.execute("""INSERT INTO diagnostics(
+                diag_id=conn.execute("""INSERT INTO diagnostics(
                     user_id,car_id,symptoms,media_path,media_type,status,created_at,analysis
                     ) VALUES(?,?,?,?,?,?,?,?)""",
                     (uid, car["id"], symptoms, str(path) if path else "", media_type,
-                     "Сохранено", now_iso(), analysis))
+                     "Сохранено", now_iso(), analysis)).lastrowid
+                extras.grant_referral(conn,uid)
         if exhausted:
             await state.clear()
             return await message.answer("Дневной лимит исчерпан. Остатки — /limits.",
@@ -1102,9 +1114,11 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         committed = True
         await state.clear()
         left = max(0, limit - n - 1)
-        await message.answer(f"✅ Обращение сохранено в истории. Осталось проверок этого типа сегодня: {left}.",
+        extra_balance=bonus_balance(uid) if kind=="text" else 0
+        await message.answer(f"✅ Обращение сохранено в истории. Осталось обычных проверок этого типа сегодня: {left}."
+                             + (f" Бонусных текстовых: {extra_balance}." if extra_balance else ""),
                              reply_markup=main_keyboard())
-        await send_long(message, analysis)
+        await send_long(message, analysis, reply_markup=feedback_button(diag_id))
     finally:
         if path and not committed:
             remove_media(path)
@@ -1253,8 +1267,16 @@ async def history_open(callback: CallbackQuery, state: FSMContext):
         if row["cost_minor"] is not None:
             text += f"💰 Стоимость: {esc(fmt_cost(row['cost_minor'], row['currency']))}\n"
         text += f"\n{esc(row['details']) or 'Без подробностей'}"
-    await send_long(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="← К истории", callback_data=f"hist:p:{page}")]]))
+    keys=[[InlineKeyboardButton(text="← К истории",callback_data=f"hist:p:{page}")]]
+    if kind=="d":
+        with db() as conn:
+            result=extras.feedback(conn,callback.from_user.id,int(number))
+        if result:
+            text+="\n\n⭐ <b>Отметка владельца о ремонте</b>\n"+extras.OUTCOMES[result["outcome"]]
+            if result["note"]:
+                text+="\n"+esc(result["note"])
+        keys.insert(0,[InlineKeyboardButton(text="⭐ Указать результат ремонта",callback_data=f"x:fb:{number}")])
+    await send_long(callback.message,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=keys))
 
 # ──────────────────────────── Хендлеры: общие ────────────────────────────
 
@@ -1387,7 +1409,7 @@ async def dashboard(message, bot):
         f"💰 Баланс Telegram — {balance}\nПлатежи по журналу — {gross} ⭐\nВозвраты — {refunds} ⭐\n"
         f"После возвратов — {gross-refunds} ⭐\n\n🔍 Записей диагностики — {checks}\n"
         f"Сегодня по лимитам (UTC)\nТекст {usage.get('text',0)} · Звук {usage.get('sound',0)} · Фото {usage.get('photo',0)}\n\nПерсональные лимиты — /limit",
-        reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0")]), protect_content=True)
+        reply_markup=admin_keys(HOME, [("🗂 Отвеченные", "done:0"),("📢 Рассылки","broadcast")]), protect_content=True)
 
 
 def get_ticket(number):
@@ -1535,6 +1557,8 @@ async def admin_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
     await state.clear()
     if action == "home":
         return await support_home(msg, bot, actor)
+    if action == "broadcast":
+        return await broadcast_panel(msg,actor,state)
     if not re.fullmatch(r"[0-9]{1,12}",val):
         return
     number = int(val)
@@ -1579,7 +1603,7 @@ async def reply_draft(message: Message, state: FSMContext):
 async def remember_user(handler, event, data):
     if event.chat.type == "private" and event.from_user and not event.from_user.is_bot:
         with db() as conn:
-            conn.execute("INSERT OR IGNORE INTO visitors VALUES(?)", (event.from_user.id,))
+            extras.register_visitor(conn,event.from_user.id,getattr(event,"text",None))
     return await handler(event, data)
 
 
@@ -1934,6 +1958,7 @@ async def my_limits(message: Message, state: FSMContext):
     for kind, consumed, maximum in limits_status(uid):
         lines.append(f"{labels[kind]} — осталось {max(0, maximum-consumed)} из {maximum}")
     lines.append(f"🚗 Гараж — {len(cars_for(uid))} из {allowance(uid, 'cars')}")
+    lines.append(f"🎁 Бонусные текстовые проверки — {bonus_balance(uid)} (после обычного лимита).")
     if personal_limit(uid) is not None:
         lines.append("🎁 Действует персональный лимит.")
     elif expiry(uid) > time.time():
@@ -2019,7 +2044,8 @@ async def plus(message: Message, state: FSMContext):
             "<b>Бесплатно / PRO</b>\n🚗 Машин в гараже — 1 / 10\n🔍 Текстовых проверок — 3 / 30\n"
             "🎙 Записей звука — 1 / 15\n📸 Фото — 1 / 15\n"
             "Лимиты проверок обновляются в 00:00 UTC. Вложение с подписью считается одной проверкой своего типа. "
-            "История и напоминания бесплатны. Экспорт /export доступен в PRO. После истечения доступа записи сохраняются.\n\n"
+            "История и напоминания бесплатны. Полный экспорт /export доступен в PRO; краткий отчёт для мастера /report — всем. "
+            "Дополнительные текстовые проверки за приглашения — /referral. После истечения доступа записи сохраняются.\n\n"
             "Результаты предварительные. Для звука оценивается спектр, для фото — видимые признаки. "
             "Сервис работает в тестовом режиме, возможны перерывы. "
             "Вопросы об оплате, недоступности услуги и возвратах — /paysupport.\n")
@@ -2201,7 +2227,8 @@ async def cmd_start(message: Message, state: FSMContext):
         "получи предварительную оценку возможных причин.\n\n"
         "🔍 Диагностика по симптомам\n🎙 Измерение звука\n📸 Оценка видимых признаков по фото\n"
         "🚗 Личный гараж и история ремонта\n🔔 Напоминания о ТО по дате и пробегу\n\n"
-        "Для начала добавь машину в гараж. Остаток проверок — /limits.",
+        "Для начала добавь машину в гараж. Остаток проверок — /limits. "
+        "Смета, топливо, паспорт авто, отчёт мастеру и приглашения — в разделе «🚘 Инструменты».",
         reply_markup=main_keyboard(),
     )
 
@@ -2226,6 +2253,8 @@ async def help_handler(message: Message, state: FSMContext):
         f"{BTN_HISTORY} — вся история с подробностями.\n\n"
         "🔔 Следующее ТО — установить дату или пробег.\n/export — история выбранного авто.\n"
         "/obd — коды ошибок со сканера.\n/limits — остаток проверок на сегодня.\n/cancel — отменить текущее действие.\n"
+        "🚘 Инструменты — смета, отчёт для мастера, топливо, паспорт, результаты ремонта, приглашения и новости.\n"
+        "🚨 Помощь в дороге — общие рекомендации и информация для диспетчера.\n"
         "Каждый пользователь видит только свои данные.",
         reply_markup=main_keyboard(),
     )
@@ -2699,6 +2728,494 @@ async def history(message: Message, state: FSMContext):
     await show_history(message, message.from_user.id)
 
 
+# ──────────────────────────── Дополнительные инструменты ────────────────────────────
+
+class Extra(StatesGroup):
+    fuel = State()
+    estimate = State()
+    feedback_note = State()
+    news_draft = State()
+    news_confirm = State()
+
+
+def extra_keys(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=name, callback_data="x:" + action) for name, action in row]
+        for row in rows
+    ])
+
+
+def extras_menu():
+    return extra_keys(
+        [("📄 Отчёт мастеру", "report"), ("💰 Смета ремонта", "estimate")],
+        [("⛽ Топливо", "fuel"), ("📋 Паспорт авто", "passport")],
+        [("🚨 Помощь в дороге", "road"), ("🎁 Пригласить друга", "referral")],
+        [("⭐ Что помогло", "feedback"), ("📢 Новости", "news")],
+    )
+
+
+def feedback_button(diag_id):
+    return extra_keys([("⭐ Указать результат ремонта", f"fb:{diag_id}")])
+
+
+def bonus_balance(uid):
+    with db() as conn:
+        return extras.bonus_balance(conn, uid)
+
+
+def amount_range(bounds, currency):
+    return (fmt_cost(bounds[0], currency) if bounds[0] == bounds[1] else
+            fmt_cost(bounds[0], currency) + " — " + fmt_cost(bounds[1], currency))
+
+
+async def show_fuel(message, uid, car_id=None):
+    car = get_car(uid, car_id) if car_id is not None else selected_car(uid)
+    if not car:
+        return await message.answer("Сначала выбери автомобиль в гараже.", reply_markup=main_keyboard())
+    with db() as conn:
+        info = extras.fuel_summary(conn, uid, car["id"])
+    lines = [f"⛽ <b>Топливо · {esc(car_label(car))}</b>",
+             f"Заправок: {info['count']} · всего {extras.liters(info['ml'])} л"]
+    if info["costs"]:
+        lines.append("Расходы: " + " · ".join(fmt_cost(cost, currency) for currency,cost in info["costs"]))
+    if info["consumption"] is not None:
+        lines.append(f"Расход между двумя последними полными заправками: {info['consumption']:.1f} л/100 км".replace(".",","))
+    else:
+        lines.append("Для расчёта расхода нужны две полные заправки с разным пробегом. Отмечай промежуточные заправки тоже.")
+    buttons = [[("➕ Записать заправку", f"fueladd:{car['id']}")]]
+    if info["recent"]:
+        lines.append("\n<b>Последние заправки</b>")
+        for r in info["recent"]:
+            lines.append(f"• {esc(r['created'][:10])}: {extras.liters(r['ml'])} л · "
+                         f"{str(format(r['km'], ',')).replace(',', ' ')} км · {fmt_cost(r['cost_minor'],r['currency'])}"
+                         + (" · полный бак" if r["full"] else ""))
+        buttons.append([("Удалить последнюю запись", f"fueldel:{car['id']}:{info['recent'][0]['id']}")])
+    buttons.append([("← Инструменты", "menu")])
+    await message.answer("\n".join(lines), reply_markup=extra_keys(*buttons))
+
+
+async def show_passport(message, uid):
+    car = selected_car(uid)
+    if not car:
+        return await message.answer("Сначала добавь автомобиль в гараж.", reply_markup=main_keyboard())
+    cid = car["id"]
+    with db() as conn:
+        count = conn.execute("""SELECT (SELECT COUNT(*) FROM diagnostics WHERE user_id=? AND car_id=?),
+            (SELECT COUNT(*) FROM service_records WHERE user_id=? AND car_id=?)""", (uid,cid,uid,cid)).fetchone()
+        last = conn.execute("SELECT title,date FROM service_records WHERE user_id=? AND car_id=? ORDER BY date DESC,id DESC LIMIT 1",
+                            (uid,cid)).fetchone()
+        fuel = extras.fuel_summary(conn,uid,cid)
+        outcomes = dict(conn.execute("""SELECT f.outcome,COUNT(*) FROM repair_feedback f
+            JOIN diagnostics d ON d.id=f.diagnosis_id WHERE f.uid=? AND d.user_id=? AND d.car_id=?
+            GROUP BY f.outcome""", (uid,uid,cid)))
+    lines = ["📋 <b>Паспорт автомобиля</b>",car_details(car), "",
+             f"Диагностик: {count[0]} · записей обслуживания: {count[1]}",
+             f"Заправок: {fuel['count']} · {extras.liters(fuel['ml'])} л"]
+    if last:
+        lines.append("Последнее обслуживание: " + esc(last["date"]) + " · " + esc(last["title"]))
+    # Keep currencies and categories separate. No conversion or invented prices.
+    totals = service_totals(uid,cid)
+    lines.append("Обслуживание: " + (" · ".join(fmt_cost(a,c) for c,a in totals) or "расходы не указаны"))
+    lines.append("Топливо: " + (" · ".join(fmt_cost(a,c) for c,a in fuel["costs"]) or "расходы не указаны"))
+    if fuel["consumption"] is not None:
+        lines.append(f"Расход последнего полного цикла: {fuel['consumption']:.1f} л/100 км".replace(".",","))
+    if outcomes:
+        lines.append("Результаты ремонта по отметкам владельца: " + ", ".join(
+            f"{extras.OUTCOMES[k]} — {v}" for k,v in outcomes.items()))
+    await message.answer("\n".join(lines), reply_markup=extra_keys([("📄 Отчёт мастеру","report"),("⛽ Топливо","fuel")],
+                                                [("← Инструменты","menu")]))
+
+
+async def workshop_report(message, uid):
+    car = selected_car(uid)
+    if not car:
+        return await message.answer("Сначала выбери автомобиль в гараже.",reply_markup=main_keyboard())
+    cid = car["id"]
+    with db() as conn:
+        checks = conn.execute("""SELECT d.id,d.created_at,d.symptoms,d.analysis,d.status,
+                    f.outcome,f.note FROM diagnostics d LEFT JOIN repair_feedback f
+                    ON f.diagnosis_id=d.id AND f.uid=d.user_id
+                    WHERE d.user_id=? AND d.car_id=? ORDER BY d.id DESC LIMIT 12""", (uid,cid)).fetchall()
+        service = conn.execute("""SELECT date,title,details,mileage FROM service_records
+            WHERE user_id=? AND car_id=? ORDER BY date DESC,id DESC LIMIT 12""", (uid,cid)).fetchall()
+    # User-visible, forwardable report. Never include chat IDs, payments, tokens,
+    # raw media paths, or any other car's data.
+    lines = ["АВТОДОКТОР — ОТЧЁТ ДЛЯ АВТОСЕРВИСА",
+             "Дата формирования: " + datetime.now(timezone.utc).date().isoformat(),
+             plain(car_details(car)),
+             "Последние 12 обращений и 12 записей обслуживания (при наличии).",
+             "Предварительные версии не являются установленным диагнозом. Данные введены владельцем.",
+             "\nДИАГНОСТИКА"]
+    if not checks:
+        lines.append("Нет записей.")
+    for row in checks:
+        lines.append(f"\n{row['created_at'][:16]} · обращение №{row['id']}\n"
+                     f"Симптомы: {clean(row['symptoms'],600)}\n"
+                     f"Предварительный результат: {clean(plain(row['analysis']),1000)}")
+        if row["outcome"] in extras.OUTCOMES:
+            lines.append("Отметка владельца: " + extras.OUTCOMES[row["outcome"]] +
+                         (" · " + clean(row["note"],350) if row["note"] else ""))
+    lines.append("\nОБСЛУЖИВАНИЕ")
+    if not service:
+        lines.append("Нет записей.")
+    for r in service:
+        lines.append(f"{r['date']} · {clean(r['title'],120)} · {fmt_km(r['mileage'])}\n{clean(r['details'],450)}")
+    report="\n".join(lines)
+    # Remove control characters other than normal whitespace.
+    report=re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", report)
+    await message.answer_document(BufferedInputFile(report.encode("utf-8"), filename="AutoDoctor_report.txt"),
+        caption="📄 Отчёт для передачи мастеру. Проверь текст перед пересылкой: в нём могут быть личные сведения из твоих записей.")
+
+
+async def estimate_start(message, state):
+    await state.set_state(Extra.estimate)
+    await message.answer("💰 <b>Смета ремонта</b>\nВведи валюту, диапазон стоимости запчастей и работ (суммы из предложений сервиса).\n"
+                         "Например: <code>RUB 10000-14000 5000-7000</code>\n"
+                         "Можно ввести точные суммы: <code>RUB 10000 5000</code>. Поддерживаются RUB, EUR, USD. "
+                         "Это калькулятор твоих цен, не рыночная оценка.",reply_markup=flow_keyboard())
+
+
+@router.message(Extra.estimate,F.text,NOT_MENU)
+async def estimate_save(message,state):
+    try:
+        currency,parts,labor=extras.parse_estimate(message.text)
+    except ValueError:
+        return await message.answer("Проверь формат: <code>RUB 10000-14000 5000-7000</code>. Только положительные или нулевые суммы.")
+    total=(parts[0]+labor[0],parts[1]+labor[1])
+    await state.clear()
+    await message.answer(f"💰 <b>Предварительная смета</b>\nЗапчасти: {amount_range(parts,currency)}\n"
+                         f"Работы: {amount_range(labor,currency)}\n\n<b>Итого: {amount_range(total,currency)}</b>\n"
+                         "Расчёт по введённым суммам. Дополнительные работы и детали могут увеличить итог.",
+                         reply_markup=main_keyboard())
+
+
+async def fuel_start(message,state,uid,cid):
+    car=get_car(uid,cid)
+    if not car:
+        return await message.answer("Автомобиль не найден.")
+    await state.set_state(Extra.fuel)
+    await state.update_data(car_id=cid)
+    await message.answer(f"⛽ Заправка · {esc(car_label(car))}\nВведи пробег, литры, общую стоимость, валюту и полный ли бак.\n"
+                         "Пример: <code>123456 42,5 2450 RUB полный</code>\nИли: <code>123500 10 600 RUB частично</code>\n"
+                         "Не меняй пробег задним числом; можно вводить несколько заправок с одинаковым пробегом.",
+                         reply_markup=flow_keyboard())
+
+
+@router.message(Extra.fuel,F.text,NOT_MENU)
+async def fuel_save(message,state):
+    uid=private_uid(message)
+    if not uid:
+        return await state.clear()
+    try:
+        values=extras.parse_fuel(message.text)
+    except ValueError:
+        return await message.answer("Формат: <code>123456 42,5 2450 RUB полный</code> или «частично».")
+    cid=(await state.get_data()).get("car_id")
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        result=extras.add_fuel(conn,uid,cid,values)
+    if result=="odometer":
+        return await message.answer("Пробег меньше предыдущей заправки. Проверь число или удали ошибочную последнюю запись.")
+    await state.clear()
+    if result!="ok":
+        return await message.answer("Автомобиль не найден.",reply_markup=main_keyboard())
+    await message.answer("✅ Заправка сохранена.",reply_markup=main_keyboard())
+    await show_fuel(message,uid,cid)
+
+
+# General safety principles based on UK Department for Transport Highway Code,
+# rules 275–277 (no jurisdiction-specific traffic-side or emergency numbers):
+# https://www.gov.uk/guidance/the-highway-code/breakdowns-and-incidents-274-to-287
+async def road_help(message, key="road"):
+    base = ("🚨 <b>Помощь в дороге</b>\nЕсли возникла опасность, прекрати движение, как только это можно сделать безопасно. "
+            "Включи аварийную сигнализацию и держись вдали от движущегося транспорта, если можешь сделать это без риска. "
+            "При непосредственной угрозе жизни или ДТП с пострадавшими свяжись с местными экстренными службами. "
+            "Следуй местным правилам и указаниям диспетчера. Не пытайся специально воспроизводить неисправность.")
+    if key=="road:danger":
+        base += "\n\nПри потере тормозов/управления, дыме, утечке топлива или иных опасных признаках не продолжай поездку. Обратись за профессиональной помощью."
+    elif key=="road:tow":
+        base += ("\n\n<b>Что сообщить службе помощи</b>\nМарка и модель машины, место остановки и направление дороги, какие симптомы уже наблюдались, "
+                 "есть ли пострадавшие или опасность. Точное местоположение передавай непосредственно диспетчеру. "
+                 "АвтоДоктор не вызывает эвакуатор самостоятельно.")
+    await message.answer(base,reply_markup=extra_keys([("Опасные признаки","road:danger")],
+              [("Что сказать эвакуатору","road:tow")],[("← Инструменты","menu")]))
+
+
+async def show_referral(message,uid,bot):
+    with db() as conn:
+        row=extras.account(conn,uid)
+        waiting=conn.execute("SELECT COUNT(*) FROM referral_invites WHERE inviter=? AND outcome IS NULL",(uid,)).fetchone()[0]
+    me=await bot.get_me()
+    link=f"https://t.me/{me.username}?start=ref_{row['code']}"
+    await message.answer("🎁 <b>Пригласи друга</b>\n"
+                         f"Твоя ссылка: {esc(link)}\n\nЗа нового пользователя, который пришёл по ссылке и завершил первую диагностику, "
+                         f"начисляется {extras.REWARD} дополнительных текстовых проверок. "
+                         f"До {extras.MAX_REWARDS} наград на аккаунт. Бонусы используются после обычного дневного лимита; "
+                         "не меняют подписку, фото- или звуковые лимиты.\n"
+                         f"Начислено приглашений: {row['earned']} · ожидают первой проверки: {waiting}\n"
+                         f"Доступно бонусных проверок: {row['balance']}",
+                         reply_markup=extra_keys([("← Инструменты","menu")]))
+
+
+async def feedback_list(message,uid):
+    car=selected_car(uid)
+    if not car:
+        return await message.answer("Сначала выбери автомобиль в гараже.")
+    with db() as conn:
+        rows=conn.execute("""SELECT d.id,d.created_at,d.symptoms,f.outcome FROM diagnostics d
+            LEFT JOIN repair_feedback f ON f.diagnosis_id=d.id AND f.uid=d.user_id
+            WHERE d.user_id=? AND d.car_id=? ORDER BY d.id DESC LIMIT 8""",(uid,car["id"])).fetchall()
+    if not rows:
+        return await message.answer("Пока нет диагностик для выбранного автомобиля.")
+    lines=["⭐ <b>Результаты ремонта</b>","Выбери обращение и отметь, что помогло. Эта запись не подтверждает диагноз автоматически."]
+    buttons=[]
+    for r in rows:
+        lines.append(f"№{r['id']} · {esc(r['created_at'][:10])} · {esc(clean(r['symptoms'],65))}\n"
+                     + extras.OUTCOMES.get(r["outcome"],"Ещё нет отметки"))
+        buttons.append([(f"Обращение №{r['id']}",f"fb:{r['id']}")])
+    buttons.append([("← Инструменты","menu")])
+    await message.answer("\n".join(lines),reply_markup=extra_keys(*buttons))
+
+
+async def feedback_menu(message,uid,did):
+    with db() as conn:
+        row=extras.diagnosis_owner(conn,uid,did)
+        result=extras.feedback(conn,uid,did) if row else None
+    if not row:
+        return await message.answer("Обращение не найдено.")
+    text=f"⭐ Результат ремонта №{did}\n{esc(clean(row['symptoms'],200))}\nЧто в итоге произошло?"
+    if result:
+        text+="\nПрежняя отметка: "+extras.OUTCOMES[result["outcome"]]
+    await message.answer(text,reply_markup=extra_keys(*[[(name,f"fbset:{did}:{code}")] for code,name in extras.OUTCOMES.items()]))
+
+
+@router.message(Extra.feedback_note,F.text,NOT_MENU)
+async def feedback_note(message,state):
+    uid=private_uid(message)
+    data=await state.get_data()
+    note="" if is_skip(message.text) else clean(message.text,600)
+    if not uid:
+        return await state.clear()
+    with db() as conn:
+        ok=extras.set_feedback(conn,uid,data.get("diag_id"),data.get("outcome"),note)
+    await state.clear()
+    await message.answer("✅ Отметка сохранена." if ok else "Обращение не найдено.",reply_markup=main_keyboard())
+
+
+async def show_news(message,uid):
+    with db() as conn:
+        active=extras.news_enabled(conn,uid)
+    await message.answer("📢 <b>Новости и предложения</b>\n"
+                         + ("Ты подписан на новости." if active else "Ты не подписан. Рассылки отключены.") +
+                         "\nПодписка добровольная. Можно отключить в любой момент командой /news или кнопкой в сообщении.",
+                         reply_markup=extra_keys([("🔕 Отписаться","news:off")] if active else
+                                                [("🔔 Подписаться на новости и акции","news:on")],
+                                                [("← Инструменты","menu")]))
+
+
+async def broadcast_panel(message,actor,state):
+    if not actor or actor!=admin_id():
+        return await message.answer("Доступ закрыт.")
+    await state.clear()
+    with db() as conn:
+        count=extras.news_count(conn)
+        jobs=extras.broadcast_stats(conn,actor)
+    text=f"📢 <b>Рассылки владельца</b>\nПолучателей, добровольно подписанных на новости: {count}.\n"
+    buttons=[[("Создать черновик","bcast:new")]]
+    labels={"queued":"в очереди","done":"завершена","canceled":"отменена"}
+    for row,counts in jobs:
+        text+=f"\n№{row['id']} · {labels[row['status']]} · отправлено {counts.get('sent',0)}; ожидают {counts.get('pending',0)}; "              f"пропущено {counts.get('skipped',0)}; ошибок {counts.get('failed',0)}; неизвестно {counts.get('unknown',0)}"
+        if row["status"]=="queued":
+            buttons.append([(f"Остановить №{row['id']}",f"bcast:cancel:{row['id']}")])
+    buttons.append([("Обновить","bcast:panel")])
+    await message.answer(text,reply_markup=extra_keys(*buttons),protect_content=True)
+
+
+@router.message(Command("broadcast"))
+async def broadcast_command(message,state):
+    return await broadcast_panel(message,private_uid(message),state)
+
+
+@router.message(Extra.news_draft,F.text,NOT_MENU)
+async def broadcast_draft(message,state):
+    uid=private_uid(message)
+    if not uid or uid!=admin_id():
+        return await state.clear()
+    body=(message.text or "").strip()
+    if not 1<=len(body)<=2000:
+        return await message.answer("Рассылка должна содержать от 1 до 2000 символов.")
+    with db() as conn:
+        count=extras.news_count(conn)
+    nonce=secrets_token()
+    await state.update_data(body=body,nonce=nonce,audience_cap=count)
+    await state.set_state(Extra.news_confirm)
+    await message.answer(f"Предпросмотр рассылки до {count} подписчиков:\n\n{body}\n\n"
+                         "Кнопка «Отправить» поставит сообщение в очередь только для добровольно подписавшихся.",
+                         parse_mode=None,protect_content=True,disable_web_page_preview=True,
+                         reply_markup=extra_keys([("Подтвердить отправку",f"bcast:send:{nonce}")],
+                                                 [("Отмена","bcast:panel")]))
+
+
+def secrets_token():
+    return os.urandom(8).hex()
+
+
+@router.message(Command("more","fuel","passport","report","estimate","road","referral","news"))
+@router.message(F.text.in_({BTN_MORE,BTN_ROAD}))
+async def extra_command(message,state,bot):
+    uid=private_uid(message)
+    if not uid:
+        return
+    key={BTN_MORE:"more",BTN_ROAD:"road"}.get(message.text, (message.text or "").split()[0].split("@")[0].lstrip("/").lower())
+    await state.clear()
+    await extra_screen(message,state,bot,uid,key)
+
+
+async def extra_screen(message,state,bot,uid,key):
+    if key in ("more","menu"):
+        await message.answer("🚘 <b>Инструменты АвтоДоктора</b>",reply_markup=extras_menu())
+    elif key=="fuel":
+        await show_fuel(message,uid)
+    elif key=="passport":
+        await show_passport(message,uid)
+    elif key=="report":
+        await workshop_report(message,uid)
+    elif key=="estimate":
+        await estimate_start(message,state)
+    elif key.startswith("road"):
+        await road_help(message,key)
+    elif key=="referral":
+        await show_referral(message,uid,bot)
+    elif key=="feedback":
+        await feedback_list(message,uid)
+    elif key=="news":
+        await show_news(message,uid)
+
+
+@router.callback_query(F.data.startswith("x:"))
+async def extra_callback(callback,state,bot):
+    uid=private_uid(callback.message,callback.from_user)
+    if not uid:
+        return await callback.answer("Доступ закрыт.",show_alert=True)
+    key=callback.data[2:]
+    msg=callback.message
+    parts=key.split(":")
+    if parts[0]=="bcast" and uid!=admin_id():
+        return await callback.answer("Доступ закрыт.",show_alert=True)
+    await callback.answer()
+    if key in ("news:on","news:off"):
+        with db() as conn:
+            extras.opt_news(conn,uid,key=="news:on")
+        return await show_news(msg,uid)
+    if parts[0]=="bcast":
+        if uid!=admin_id():
+            return
+        if key=="bcast:new":
+            await state.clear()
+            await state.set_state(Extra.news_draft)
+            return await msg.answer("Напиши текст рассылки. Сначала покажу предпросмотр; ничего не отправится без подтверждения.",
+                                    reply_markup=flow_keyboard())
+        if key=="bcast:panel":
+            return await broadcast_panel(msg,uid,state)
+        if len(parts)==3 and parts[1]=="send":
+            data=await state.get_data()
+            if await state.get_state()!=Extra.news_confirm.state or data.get("nonce")!=parts[2]:
+                return await msg.answer("Подтверждение устарело.")
+            body=data.get("body","")
+            if not 1<=len(body)<=2000:
+                return await msg.answer("Некорректный черновик.")
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                job=extras.create_broadcast(conn,uid,body,max_count=data.get("audience_cap",0))
+            if job==-1:
+                await state.set_state(Extra.news_draft)
+                return await msg.answer("Получателей стало больше. Напиши текст заново для обновлённого предпросмотра; ничего не отправлено.")
+            await state.clear()
+            return await msg.answer(f"✅ Рассылка №{job} поставлена в очередь." if job else
+                                    ("Нет подписчиков." if job==0 else "Предыдущая рассылка ещё выполняется."),
+                                    reply_markup=extra_keys([("Статус","bcast:panel")]))
+        if len(parts)==3 and parts[1]=="cancel" and re.fullmatch(r"[0-9]{1,15}",parts[2]):
+            with db() as conn:
+                extras.cancel_broadcast(conn,uid,int(parts[2]))
+            return await broadcast_panel(msg,uid,state)
+        return
+    if key in {"menu","report","estimate","fuel","passport","road","road:danger","road:tow","referral","feedback","news"}:
+        await state.clear()
+        return await extra_screen(msg,state,bot,uid,key)
+    if len(parts)==2 and re.fullmatch(r"[0-9]{1,15}",parts[1]):
+        number=int(parts[1])
+        if parts[0]=="fueladd":
+            await state.clear()
+            return await fuel_start(msg,state,uid,number)
+        if parts[0]=="fb":
+            await state.clear()
+            return await feedback_menu(msg,uid,number)
+    if len(parts)==3 and parts[0]=="fbset" and re.fullmatch(r"[0-9]{1,15}",parts[1]) and parts[2] in extras.OUTCOMES:
+        did,outcome=int(parts[1]),parts[2]
+        with db() as conn:
+            ok=extras.set_feedback(conn,uid,did,outcome)
+        if not ok:
+            return await msg.answer("Обращение не найдено.")
+        await state.clear()
+        await state.set_state(Extra.feedback_note)
+        await state.update_data(diag_id=did,outcome=outcome)
+        return await msg.answer("✅ Отметка сохранена. Напиши, что проверили или заменили, либо «—» для пропуска.",
+                                reply_markup=flow_keyboard(optional=True))
+    if len(parts)==3 and parts[0] in ("fueldel","fuelconfirm") and all(re.fullmatch(r"[0-9]{1,15}",v) for v in parts[1:]):
+        cid,record_id=map(int,parts[1:])
+        car=get_car(uid,cid)
+        if not car:
+            return await msg.answer("Автомобиль не найден.")
+        if parts[0]=="fueldel":
+            return await msg.answer(f"Удалить последнюю заправку для {esc(car_label(car))}? Пробег в гараже автоматически не уменьшится.",
+                 reply_markup=extra_keys([("Подтвердить удаление",f"fuelconfirm:{cid}:{record_id}")],[("Отмена","fuel")]))
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ok=extras.delete_last_fuel(conn,uid,cid,record_id)
+        await msg.answer("✅ Запись удалена." if ok else "Запись уже изменилась или недоступна.")
+        return await show_fuel(msg,uid,cid)
+
+
+async def broadcast_step(bot):
+    owner=admin_id()
+    if not owner:
+        return False,5
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row=extras.next_delivery(conn,owner)
+        if not row:
+            return False,5
+        job,uid,body=row["job"],row["uid"],row["body"]
+        if not extras.claim_delivery(conn,owner,job,uid):
+            return True,.1
+    status,delay="sent",.2
+    try:
+        await bot.send_message(uid,"📢 АвтоДоктор · новости\n\n"+body,parse_mode=None,disable_web_page_preview=True,
+                               reply_markup=extra_keys([("🔕 Отписаться","news:off")]))
+    except TelegramRetryAfter as exc:
+        status,delay="pending",max(1,float(exc.retry_after)+1)
+    except TelegramForbiddenError:
+        status="failed"
+        with db() as conn:
+            extras.opt_news(conn,uid,False)
+    except Exception as exc:
+        logger.warning("Неопределённый результат рассылки (%s)",type(exc).__name__)
+        status="unknown"
+    with db() as conn:
+        extras.finish_delivery(conn,job,uid,status)
+    return True,delay
+
+
+async def broadcast_worker(bot):
+    while True:
+        try:
+            _,delay=await broadcast_step(bot)
+        except Exception as exc:
+            logger.warning("Очередь рассылок (%s)",type(exc).__name__)
+            delay=5
+        await asyncio.sleep(delay)
+
+
 @router.callback_query()
 async def stale_button(callback: CallbackQuery):
     await callback.answer("Кнопка устарела. Открой нужный раздел заново.", show_alert=True)
@@ -2747,6 +3264,14 @@ async def main():
         BotCommand(command="start", description="Главное меню"),
         BotCommand(command="limits", description="Остаток проверок на сегодня"),
         BotCommand(command="history", description="История автомобилей"),
+        BotCommand(command="more", description="Дополнительные инструменты"),
+        BotCommand(command="road", description="Помощь в дороге"),
+        BotCommand(command="fuel", description="Учёт топлива"),
+        BotCommand(command="passport", description="Паспорт автомобиля"),
+        BotCommand(command="report", description="Отчёт для автосервиса"),
+        BotCommand(command="estimate", description="Калькулятор сметы"),
+        BotCommand(command="referral", description="Пригласить друга"),
+        BotCommand(command="news", description="Настройки новостей"),
         BotCommand(command="obd", description="Диагностика по коду OBD-II"),
         BotCommand(command="buy", description="PRO и условия подписки"),
         BotCommand(command="stoppro", description="Отключить продление PRO"),
@@ -2760,11 +3285,13 @@ async def main():
 
     logger.info("АвтоДоктор запущен")
     task = asyncio.create_task(reminders(bot))
+    news_task = asyncio.create_task(broadcast_worker(bot))
     try:
         await dp.start_polling(bot, close_bot_session=False)
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        news_task.cancel()
+        await asyncio.gather(task,news_task,return_exceptions=True)
         await bot.session.close()
 
 
