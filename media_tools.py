@@ -147,4 +147,6 @@ def measure(samples):
               "peak":float(peak*10),"stability":stable,"flatness":max(0.,min(1.,flatness)),
               "modulation":modulation,"transient_rate":len(events)/(len(chunks)/100),
               "relative_level_db":float(20*np.log10(max(1e-5,np.sqrt(np.mean(samples**2)))))}
+    from sound_diagnostics import profile
+    features["profile"] = profile(samples, RATE)
     return SoundResult(summary,features)

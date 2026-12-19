@@ -307,3 +307,20 @@ CHECKLISTS = {
         ("Если есть опасные симптомы, отложи поездку до осмотра.","If there are dangerous symptoms, postpone the trip until inspection."),
     ]),
 }
+
+
+def vin_garage_fields(fields,complete):
+    """Use only fully decoded, concrete specs; no VIN or identifiers."""
+    import re
+    if not complete:
+        return None
+    data=dict(fields)
+    make=(data.get("Марка / Make") or "").strip()
+    model=(data.get("Модель / Model") or "").strip()
+    year=(data.get("Год / Year") or "").strip()
+    if not (make and model and re.fullmatch(r"[0-9]{4}",year) and 1950<=int(year)<=datetime.now(timezone.utc).year+1):
+        return None
+    if any(len(x)>100 or re.search(r"[\x00-\x1f<>]|\b(?:unknown|not applicable|other|n/a)\b",x,re.I) for x in (make,model)):
+        return None
+    # Engine and mileage deliberately left to the owner; VIN never stored.
+    return {"name":(make+" "+model)[:120],"make":make,"model":model,"year":year}
