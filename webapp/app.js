@@ -13,7 +13,7 @@ function selected(){return model?.cars.find(c=>c.id===model.selected)||null;}
 function carName(c){return [c.make,c.model].filter(Boolean).join(" ")||c.name||"Автомобиль";}
 function empty(parent,text){replace(parent,el("p","muted",text));}
 async function request(action, params={}){
-  const res=await fetch("/app/api",{method:"POST",headers:{"Content-Type":"application/json"},cache:"no-store",credentials:"omit",body:JSON.stringify({initData,action,...params})});
+  const res=await fetch("/app/api",{method:"POST",headers:{"Content-Type":"application/json"},cache:"no-store",credentials:"same-origin",body:JSON.stringify({initData,action,...params})});
   let result;
   try{result=await res.json();}catch{throw Error("Сервер временно недоступен. Повтори позже.");}
   if(!res.ok)throw Error(result.error||"Не удалось выполнить действие.");
