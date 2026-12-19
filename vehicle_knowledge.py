@@ -47,7 +47,48 @@ def init_vehicle_knowledge(conn: sqlite3.Connection) -> None:
         """CREATE INDEX IF NOT EXISTS idx_vehicle_issues_lookup
            ON vehicle_issues(make, model, year_from, year_to, status)"""
     )
+    seed_manual_guidance(conn)
 
+
+# Curated troubleshooting paths, not frequency claims or confirmed defects.
+_VAZ_SOURCE="https://www.vazbook.ru/15/2114/main/service/diagnostika-neispravnostey-avtomobilya-i-sposoby-ih-ustraneniya"
+_TOYOTA_SOURCE="https://assets.sia.toyota.com/publications/en/om-s/OM33748U/pdf/OM33748U.pdf#page=150"
+# make, model, first/last applicable year, market, topic, matching phrase,
+# summary, workshop check, source label, source URL.
+_MANUAL_ROWS=(
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Запуск","не заводится не запускается стартер",
+  "Направление зависит от того, проворачивается ли мотор: питание и цепь запуска либо топливоподача, зажигание, сигналы управления.", "Проверка цепи пуска или систем двигателя по характеру отказа.", "Vazbook: диагностика 2114, пункты 1–2",_VAZ_SOURCE),
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Холостой ход","плавают обороты нестабильный холостой",
+  "Возможны негерметичный впуск, ограничение подачи воздуха или топлива.", "Проверить герметичность впуска и параметры питания.", "Vazbook: диагностика 2114, пункт 8",_VAZ_SOURCE),
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Пропуски","троит пропуски зажигания",
+  "Проверяются свечи, система зажигания, топливоподача и компрессия.", "Локализовать цилиндр и проверить соответствующие системы, не заменяя детали наугад.", "Vazbook: диагностика 2114, пункты 9–10",_VAZ_SOURCE),
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Смазка","давление масла масленка",
+  "Аварийный индикатор может быть связан с реальным дефицитом давления или цепью датчика.", "Доставить авто без запуска; специалист проверит фактическое давление и сигнал датчика.", "Vazbook: диагностика 2114, пункт 12",_VAZ_SOURCE),
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Охлаждение","перегрев кипит температура радиатор",
+  "Проверяются герметичность охлаждения, циркуляция и теплоотвод.", "После доставки и остывания проверить насос, радиатор, термостат и вентилятор.", "Vazbook: диагностика 2114, пункт 16",_VAZ_SOURCE),
+ ("ВАЗ","2114",2004,2013,"Руководство для Samara-2","Зарядка","горит аккумулятор лампа зарядки генератор",
+  "Предупреждение о зарядке связано с проверкой приводного ремня, генератора и проводки.", "Проверить привод и выход генератора в сервисе.", "Vazbook: диагностика 2114, пункты 17–18",_VAZ_SOURCE),
+ ("Toyota","Camry",2007,2007,"США; руководство 2007 модельного года","Смазка","давление масла масленка",
+  "Предупреждение LOW ENGINE OIL PRESSURE относится к недостаточному давлению в системе смазки.", "Выключить двигатель после безопасной остановки, организовать проверку давления.", "Toyota: руководство Camry 2007, стр. 139–142",_TOYOTA_SOURCE),
+ ("Toyota","Camry",2007,2007,"США; руководство 2007 модельного года","Охлаждение","перегрев кипит температура радиатор",
+  "Предупреждение WATER TEMP относится к повышенной температуре охлаждающей жидкости.", "Остановиться, дать мотору остыть, не открывать горячую систему; организовать осмотр.", "Toyota: руководство Camry 2007, стр. 139–142",_TOYOTA_SOURCE),
+)
+_MANUAL_PATTERNS={
+ "Запуск":r"не\s+(?:завод|запуск|крут)\w*|стартер|не запуст",
+ "Холостой ход":r"плава\w* оборот|нестабил\w* холост",
+ "Пропуски":r"трои\w*|пропуск\w* (?:зажиг|восплам)|p030[0-9]",
+ "Смазка":r"давлен\w* масл|масленк",
+ "Охлаждение":r"перегре|кипи\w*|температур\w*.*(?:высок|красн|зашкал)",
+ "Зарядка":r"(?:ламп|горит|значок|индикатор).*?(?:аккумулятор|заряд)|генератор|не заряжа",
+}
+
+def seed_manual_guidance(conn):
+    for make,model,y1,y2,market,topic,symptoms,summary,checks,title,url in _MANUAL_ROWS:
+        conn.execute("""INSERT INTO vehicle_issues
+            (make,model,year_from,year_to,market,component,symptoms,known_issue,checks,evidence_type,source_title,source_url,confidence)
+            SELECT ?,?,?,?,?,?,?,?,?, 'manual',?,?, 'reference_only'
+            WHERE NOT EXISTS(SELECT 1 FROM vehicle_issues WHERE make=? AND model=? AND component=? AND evidence_type='manual' AND source_url=?)""",
+            (make,model,y1,y2,market,topic,symptoms,summary,checks,title,url,make,model,topic,url))
 
 # Словари понятий помогают сопоставлять русское описание водителя
 # с немецкими формулировками официальных кампаний KBA.
@@ -128,6 +169,15 @@ def find_vehicle_issues(
             if item["year_to"] is not None and year > item["year_to"]:
                 continue
         if item["engine"] and (not engine or _norm(item["engine"]) != engine):
+            continue
+        # Curated repair-guide entries require their specific symptom pattern;
+        # broad words ("engine", "oil") must not surface unrelated procedures.
+        if item["evidence_type"]=="manual":
+            pattern=_MANUAL_PATTERNS.get(item["component"])
+            if not pattern or not re.search(pattern,str(symptoms or "").casefold().replace("ё","е")):
+                continue
+            item["_score"]=10
+            rows.append(item)
             continue
         # Название узла и признаки важнее общего описания кампании.
         component_terms = _search_terms(item.get("component"))
