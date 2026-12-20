@@ -16,7 +16,7 @@ function empty(parent,text){replace(parent,el("p","muted",text));}
 function haptic(type){try{tg?.HapticFeedback?.notificationOccurred(type);}catch{}}
 function chat(action){
   if(busy||expired)return;
-  if(!["diagnose","sound","photo","obd","add","road","limits"].includes(action))return;
+  if(!["diagnose","sound","photo","obd","add","road","limits","pdf"].includes(action))return;
   const url="https://t.me/autodoctor1_bot?start=garage_"+action;
   try{if(tg?.openTelegramLink){tg.openTelegramLink(url);return;}}catch{}
   // The user can retry in Telegram when a legacy client cannot open deep links.
@@ -50,7 +50,7 @@ async function request(action, params={}){
   finally{clearTimeout(timer);}
 }
 async function load(params={},action="view"){
-  if(busy||expired||!initData||$("edit-dialog").open)return;
+  if(busy||expired||!initData||$("edit-dialog").open||$("tool-dialog").open)return;
   setBusy(true);
   status("Обновляю данные…");
   try{model=await request(action,params);render();status("");}
@@ -63,7 +63,7 @@ function selectTab(name){
   document.querySelectorAll("[data-tab]").forEach(b=>{const active=b.dataset.tab===name;b.classList.toggle("active",active);b.setAttribute("aria-selected",active?"true":"false");b.tabIndex=active?0:-1;});
   document.querySelectorAll(".tab-panel").forEach(s=>s.hidden=s.id!=="tab-"+name);
 }
-function navigateTab(name){selectTab(name);try{window.scrollTo(0,0);}catch{}}
+function navigateTab(name){selectTab(name);try{tg?.HapticFeedback?.impactOccurred("light");}catch{}try{window.scrollTo(0,0);}catch{}}
 function row(label,value,parts,max){
   const r=el("div","chart-row");r.append(el("time","",label),el("div","value",value));
   const track=el("div","track");
@@ -134,7 +134,7 @@ function render(){
   else {empty($("next-plan"),"Нет активных напоминаний.");empty($("plan-list"),"Запланируй следующее обслуживание.");}
   const km=stats.mileage||[],max=Math.max(0,...km.map(x=>x[1]));
   renderChart($("mileage-chart"),km.map(x=>row(x[0].slice(5).split("-").reverse().join("."),formatKm(x[1]),[[x[1],"km-bar"]],max)),"Появится после обновления пробега, записи ТО или заправки.");
-  renderCosts();renderHistory();selectTab(tab);
+  renderCosts();renderHistory();selectTab(tab);window.garageToolsOnRender?.();
 }
 function field(name,title,type,opts={}){
   const label=el("label","",title),input=type==="textarea"?el("textarea"):type==="select"?el("select"):el("input");
