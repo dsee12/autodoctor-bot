@@ -19,14 +19,14 @@
     <div id="status" role="status" aria-live="polite" class="status">Загрузка гаража…</div>
     <aside id="connection" class="connection" role="status" aria-live="polite" hidden></aside>
     <button id="retry-view" class="secondary recovery-action" type="button" hidden>Повторить загрузку</button>
-    <aside id="chat-fallback" class="card chat-fallback" hidden><p>Если переход не открылся, используй ссылку.</p><a id="chat-fallback-link" class="primary" href="https://t.me/autodoctor1_bot" target="_blank" rel="noopener noreferrer">Перейти в Telegram</a></aside>
+    <aside id="chat-fallback" class="card chat-fallback" hidden><p>Если чат не открылся, используй ссылку. Если гараж остался поверх чата, закрой его крестиком.</p><a id="chat-fallback-link" class="primary" href="https://t.me/autodoctor1_bot" target="_blank" rel="noopener noreferrer">Перейти в Telegram</a></aside>
     <section id="loading" class="skeleton" aria-hidden="true"><div></div><div></div><div></div></section>
     <section id="no-session" class="card empty" hidden>
       <div class="empty-icon" aria-hidden="true">A.</div><h2>Открой свой гараж</h2>
       <p>Открой приложение из чата АвтоДоктора в Telegram, чтобы увидеть свои автомобили.</p>
       <a class="primary" href="https://t.me/autodoctor1_bot">Открыть АвтоДоктор</a>
     </section>
-    <section id="no-cars" class="card empty" hidden><div class="empty-icon" aria-hidden="true">+</div><h2>Твоя первая машина</h2><p>Добавь автомобиль, чтобы сохранять диагностики, расходы и обслуживание в одном месте.</p><button class="primary" id="empty-add" data-form="add_car">Добавить автомобиль</button><button class="secondary" data-chat="diagnose">Диагностика без гаража</button><button class="text-btn" data-close>← Вернуться к чату</button></section>
+    <section id="no-cars" class="card empty" hidden><div class="empty-icon" aria-hidden="true">+</div><h2>Твоя первая машина</h2><p>Добавь автомобиль, чтобы сохранять диагностики, расходы и обслуживание в одном месте.</p><button class="primary" id="empty-add" data-form="add_car">Добавить автомобиль</button><button class="secondary" data-chat="diagnose">Диагностика без гаража в чате</button><button class="text-btn" data-close>← Вернуться к чату</button></section>
     <div id="workspace" hidden>
       <section class="car-card" aria-label="Выбранный автомобиль">
         <div class="car-card-top"><span class="overline"><i class="live-dot"></i> Мой автомобиль</span><button class="quiet car-add" data-form="add_car" aria-label="Добавить автомобиль">+ Авто</button></div>
@@ -66,7 +66,7 @@
         <button class="diagnosis-option" data-tool="diag" data-kind="obd"><span class="action-icon" aria-hidden="true">#</span><span><strong>Коды ошибок OBD-II</strong><small>Введи код со сканера</small></span><b aria-hidden="true">›</b></button>
         <div class="section-head inline-head"><h2>Помощник водителя</h2></div>
         <div class="tool-grid"><button data-tool="assistant"><span class="quick-symbol" aria-hidden="true">?</span><strong>С чего начать</strong><small>Пошаговые вопросы</small></button><button data-tool="systems"><span class="quick-symbol" aria-hidden="true">▤</span><strong>Узлы автомобиля</strong><small>Выбери область</small></button><button data-tool="lights"><span class="quick-symbol" aria-hidden="true">!</span><strong>Индикаторы</strong><small>Что означает значок</small></button><button data-tool="parts"><span class="quick-symbol" aria-hidden="true">↗</span><strong>Запчасти</strong><small>Поиск и запрос продавцу</small></button></div>
-        <article class="card help-card"><div><h2>Помощь в дороге</h2><p>Если сомневаешься в безопасности поездки — остановись там, где это безопасно, и обратись за помощью.</p></div><button class="secondary" data-chat="road">Открыть помощь</button></article>
+        <article class="card help-card"><div><h2>Помощь в дороге</h2><p>Если сомневаешься в безопасности поездки — остановись там, где это безопасно, и обратись за помощью.</p></div><button class="secondary" data-chat="road">Открыть помощь в чате</button></article>
         <button class="text-btn" data-tool="limits">Посмотреть остаток проверок →</button>
         <p class="muted">Диагностика предварительная. Не воспроизводи неисправность ради записи.</p>
       </section>
