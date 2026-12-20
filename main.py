@@ -45,7 +45,7 @@ from typing import Optional
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from vehicle_knowledge import init_vehicle_knowledge, find_vehicle_issues, format_vehicle_issues
@@ -1153,16 +1153,27 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         caption=rest
     symptoms = "\n".join(dict.fromkeys(x for x in (description, caption) if x))
     warnings = critical_warnings(symptoms)
-    if not car:
-        await diagnosis_vehicle_prompt(message,state,symptoms)
-        return
     first = driver.first_action(symptoms,warnings)
     if warnings:
         await message.answer(first)
+        await state.clear()
+        return await message.answer("Экстренная подсказка бесплатная: лимит не списан. Диагностика и файл не сохранены. После устранения опасности можно начать новую проверку.",reply_markup=main_keyboard())
+    if data.get("car_snapshot"):
+        try:driver.assert_same_vehicle(data["car_snapshot"],car)
+        except driver.VehicleChanged as exc:
+            await message.answer(str(exc))
+            await diagnosis_vehicle_prompt(message,state,symptoms)
+            if extract_media(message):
+                await state.update_data(resend_media=True)
+                await message.answer("Файл пока не обработан. После выбора машины пришли его снова.")
+            return
+    if not car:
+        await diagnosis_vehicle_prompt(message,state,symptoms)
+        return
 
     media = extract_media(message)
-    if warnings and media:
-        return await message.answer("Сейчас важнее безопасная остановка. Файл не обрабатываю, лимит не списан. После устранения опасности можно продолжить диагностику.",reply_markup=main_keyboard())
+    if not media and driver.needs_symptom_detail(symptoms):
+        return await message.answer("Уточни, что именно происходит: например, не заводится, слышен стук или горит индикатор. Лимит не списан.",reply_markup=diagnostic_keyboard())
     photos = {".jpg", ".jpeg", ".png", ".webp"}
     kind = ("photo" if media[2] in photos else "sound") if media else "text"
     day = datetime.now(timezone.utc).date().isoformat()
@@ -1196,6 +1207,8 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
                     "Убери лица, номера и документы. Если согласен, отправь снимок ещё раз. "
                     "Иначе выбери текстовый результат или /cancel.")
 
+            if MEDIA_SLOTS.locked():
+                return await message.answer("Сейчас обрабатывается другой файл. Повтори попытку немного позже. Лимит не списан.")
             path = MEDIA_DIR / f"{uid}_{uuid.uuid4().hex}{suffix}"
             await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
             try:
@@ -1222,15 +1235,20 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
 
         try:
-            analysis=await build_diagnosis_analysis(uid,car,symptoms,warnings,image,measurement,sound_features,note)
+            analysis=await build_diagnosis_analysis(uid,car,symptoms,warnings,image,measurement,sound_features,note,external=bool(image) or data.get("external",True))
         except ValueError as exc:
             return await message.answer(str(exc))
 
+        # Re-evaluate the UTC day at COMMIT, since processing can span midnight.
         # The quota check and history write must be one atomic transaction.
+        day = datetime.now(timezone.utc).date().isoformat()
         limit = allowance(uid, kind)
         exhausted = False
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if car["id"] is not None:
+                current=conn.execute("SELECT * FROM cars WHERE user_id=? AND id=?",(uid,car["id"])).fetchone()
+                driver.assert_same_vehicle(car,current)
             row = conn.execute("SELECT n FROM daily_usage WHERE uid=? AND kind=? AND day=?",
                                (uid, kind, day)).fetchone()
             n = row[0] if row else 0
@@ -1261,6 +1279,9 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(("✅ Обращение сохранено в истории. " if diag_id is not None else "✅ Разбор без добавления машины. В гараже и истории не сохранён. ")+f"Осталось обычных проверок этого типа сегодня: {left}."
                              + (f" Бонусных текстовых: {extra_balance}." if extra_balance else ""),
                              reply_markup=main_keyboard())
+    except driver.VehicleChanged as exc:
+        await state.clear()
+        await message.answer(str(exc),reply_markup=main_keyboard())
     finally:
         if path and not committed:
             remove_media(path)
@@ -2784,9 +2805,17 @@ def diagnosis_car_title(car):
 
 async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
     """One short initial answer, without spending a diagnosis or waiting for AI."""
-    await state.update_data(car_id=car["id"],temporary_car={"make":car["make"],"model":car["model"],**({"year":car["year"]} if car["year"] else {})} if car["id"] is None else None,symptoms=symptoms,pending_vehicle=None,pending_ids=[])
+    await state.update_data(car_id=car["id"],car_snapshot=driver.vehicle_snapshot(car),temporary_car={"make":car["make"],"model":car["model"],**({"year":car["year"]} if car["year"] else {})} if car["id"] is None else None,symptoms=symptoms,pending_vehicle=None,pending_ids=[])
+    requested=(await state.get_data()).get("requested_media")
+    if requested in (BTN_SOUND,BTN_PHOTO) and not critical_warnings(symptoms):
+        return await diagnosis_media_prompt(message,state,car,requested)
+    if requested:
+        await state.update_data(requested_media=None,mode=None)
     if not symptoms:
         await state.set_state(Diagnosis.symptoms)
+        if (await state.get_data()).get("requested_obd"):
+            await state.update_data(requested_obd=False)
+            return await message.answer(f"🔌 <b>Коды OBD-II · {esc(diagnosis_car_title(car))}</b>\nНапиши код со сканера, например P0300, и добавь симптомы. Код не является окончательным диагнозом. Описание и параметры автомобиля могут обрабатываться внешним сервисом.",reply_markup=diagnostic_input_keyboard())
         return await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\nЧто случилось? Напиши как есть, например: «Не заводится» или «Стук спереди». Можно приложить запись или фото. Если известны коды агрегатов, допиши: «; двигатель: 2AR-FE; коробка: U760E».\n"
                                     "Описание и параметры авто могут обрабатываться внешним сервисом. Не присылай личные данные и не переписывайся за рулём.",reply_markup=diagnostic_input_keyboard())
     await state.set_state(Diagnosis.media)
@@ -2805,7 +2834,7 @@ async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
 
 
 async def diagnosis_vehicle_prompt(message,state,symptoms=""):
-    await state.update_data(car_id=None,temporary_car=None,pending_vehicle=None,pending_ids=[],symptoms=symptoms)
+    await state.update_data(car_id=None,car_snapshot=None,temporary_car=None,pending_vehicle=None,pending_ids=[],symptoms=symptoms)
     await state.set_state(Diagnosis.vehicle)
     prompt="Какая машина? Напиши марку и модель, например <b>ВАЗ 2114</b> или <b>Toyota Camry</b>. Можно сразу с годом и проблемой: «ВАЗ 2114 2009, не заводится». Если год не знаешь, пропусти его."
     if symptoms:prompt=driver.first_action(symptoms,critical_warnings(symptoms))+"\n\n"+prompt
@@ -2825,7 +2854,7 @@ async def prepare_diagnosis_vehicle(message,state,make,model,symptoms="",*,resen
         if resend:await message.answer("Файл ещё не обработан. После уточнения машины отправь его снова.")
         return
     await state.set_state(Diagnosis.confirm)
-    await state.update_data(car_id=None,temporary_car=None,pending_vehicle=spec,pending_ids=[c["id"] for c in matches],symptoms=symptoms,resend_media=resend)
+    await state.update_data(car_id=None,car_snapshot=None,temporary_car=None,pending_vehicle=spec,pending_ids=[c["id"] for c in matches],symptoms=symptoms,resend_media=resend)
     prompt=driver.first_action(symptoms,critical_warnings(symptoms))+"\n\n" if symptoms else ""
     prompt+=f"🚗 Ты указал: <b>{esc(make)} {esc(model)}{(' · '+esc(year)) if year else ''}</b>."
     if matches:
@@ -2910,6 +2939,7 @@ async def diagnosis_vehicle_media(message,state):
         await state.update_data(symptoms=combined,resend_media=True)
         return await message.answer((driver.first_action(combined,critical_warnings(combined))+"\n\n" if combined else "")+"Сначала подтверди автомобиль. Файл пока не обработан; затем его нужно отправить снова.")
     await diagnosis_vehicle_prompt(message,state,combined)
+    await state.update_data(resend_media=True)
     await message.answer("Файл пока не обработан. После выбора машины пришли его снова.")
 
 
@@ -2932,23 +2962,29 @@ async def diagnosis_vehicle_text(message,state):
     await message.answer("Укажи машину точно, например «ВАЗ 2114». Если марка редкая, введи её так: марка | модель. Не буду угадывать другую машину.")
 
 
+async def diagnosis_media_prompt(message,state,car,mode):
+    photo=mode==BTN_PHOTO
+    await state.set_state(Diagnosis.media)
+    await state.update_data(car_id=car["id"],car_snapshot=driver.vehicle_snapshot(car),mode=mode,requested_media=mode,photo_ok=photo)
+    prompt = ("Отправь чёткое фото детали или панели без номеров, документов и лиц. Если это панель, добавь подпись «Фото приборной панели». "
+              "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису для анализа."
+              if photo else "Пришли уже имеющиеся 5–20 секунд звука без музыки и речи. Не запускай двигатель и не вызывай неисправность ради записи. "
+              "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, доли энергии, всплески и повторение уровня; по одному звуку нельзя определить поломку.")
+    await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n{prompt}\nДо 20 МБ. Можно добавить подпись. "
+                         "Описание и параметры авто могут обрабатываться внешним сервисом. "
+                         +("Успешное обращение сохранится в истории." if car["id"] is not None else "Разбор без добавления машины не сохраняется в истории."),
+                         reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=DIAG_CHANGE),KeyboardButton(text=BTN_CANCEL)]],resize_keyboard=True))
+
+
 @router.message(F.text.in_({BTN_SOUND, BTN_PHOTO}))
 async def quick_media(message: Message, state: FSMContext, mode=None):
     await state.clear()
+    mode=mode or message.text
+    await state.update_data(requested_media=mode)
     car = selected_car(message.from_user.id)
     if not car:
         return await diagnosis_vehicle_prompt(message,state)
-    mode=mode or message.text
-    photo = mode == BTN_PHOTO
-    await state.set_state(Diagnosis.media)
-    await state.update_data(car_id=car["id"], mode=mode, photo_ok=photo)
-    prompt = ("Отправь чёткое фото детали или панели без номеров, документов и лиц. Если это панель, добавь подпись «Фото приборной панели». "
-              "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису для анализа."
-              if photo else "Пришли уже имеющиеся 5–20 секунд звука на стоянке без музыки и речи. Не запускай двигатель и не вызывай неисправность ради записи. "
-              "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, доли энергии, всплески и повторение уровня; по одному звуку нельзя определить поломку.")
-    await message.answer(f"🚗 <b>{esc(car_label(car))}</b>\n{prompt}\nДо 20 МБ. Можно добавить подпись. "
-                         "Успешное обращение сохранится в истории. Описание и параметры авто обрабатываются внешним сервисом.",
-                         reply_markup=flow_keyboard())
+    return await diagnosis_media_prompt(message,state,car,mode)
 
 
 @router.message(F.text == BTN_DIAG)
@@ -2965,8 +3001,9 @@ async def obd_start(message: Message,state: FSMContext):
     await state.clear()
     car=selected_car(message.from_user.id)
     if not car:
-        return await message.answer("Сначала добавь автомобиль в гараж.",reply_markup=main_keyboard())
-    await state.update_data(car_id=car["id"])
+        await state.update_data(requested_obd=True)
+        return await diagnosis_vehicle_prompt(message,state)
+    await state.update_data(car_id=car["id"],car_snapshot=driver.vehicle_snapshot(car))
     await state.set_state(Diagnosis.symptoms)
     await message.answer(f"🔌 <b>Коды OBD-II · {esc(car_label(car))}</b>\n"
                          "Напиши код или несколько кодов со сканера, например P0300 P0171, "
@@ -2985,8 +3022,8 @@ async def diagnosis_direct_media(message: Message,state: FSMContext,bot: Bot):
 @router.message(Diagnosis.symptoms, F.text, NOT_MENU)
 async def diagnosis_symptoms(message: Message, state: FSMContext):
     text = clean(message.text, 1000)
-    if len(text) < 3:
-        await message.answer("Опиши проблему хотя бы одним словом или пришли код ошибки.")
+    if driver.needs_symptom_detail(text):
+        await message.answer("Опиши конкретный симптом или пришли код ошибки. Например: «Не заводится», «Скрип при торможении» или P0300.")
         return
     data = await state.get_data()
     if driver.ambiguous_vehicle(text):
@@ -2995,6 +3032,11 @@ async def diagnosis_symptoms(message: Message, state: FSMContext):
     parsed=driver.parse_vehicle(text,vehicle_entry=True)
     if parsed:return await prepare_diagnosis_vehicle(message,state,*parsed)
     car=get_car(message.from_user.id,data.get("car_id",0)) or temporary_diagnosis_car(data.get("temporary_car"))
+    if data.get("car_snapshot"):
+        try:driver.assert_same_vehicle(data["car_snapshot"],car)
+        except driver.VehicleChanged as exc:
+            await message.answer(str(exc))
+            return await diagnosis_vehicle_prompt(message,state,text)
     if not car:return await diagnosis_vehicle_prompt(message,state,text)
     await diagnosis_question(message,state,car,text)
 
@@ -3025,11 +3067,18 @@ async def diagnosis_invalid(message: Message, state: FSMContext):
     if parsed:
         make,model,year,rest=driver.vehicle_details(*parsed)
         return await prepare_diagnosis_vehicle(message,state,make,model,rest or data.get("symptoms",""),year=year)
-    combined=clean("\n".join(x for x in (data.get("symptoms"),text) if x),1000)
-    await state.update_data(symptoms=combined)
-    warnings=critical_warnings(combined)
+    # Keep the latest observation even when the original description is long,
+    # and never let a newly reported danger disappear through truncation.
+    old_text=data.get("symptoms") or ""
+    warnings=critical_warnings(old_text+"\n"+text)
     if warnings:
-        await message.answer(driver.first_action(combined,warnings))
+        await state.clear()
+        return await message.answer(driver.first_action(old_text+"\n"+text,warnings)+"\n\nЭкстренная подсказка бесплатная: лимит не списан. После устранения опасности начни новую проверку.",reply_markup=main_keyboard())
+    if text.casefold().strip(" .!?")=="не знаю":
+        combined=old_text
+    else:
+        combined="\n".join(x for x in (old_text[:max(0,999-len(text))].rstrip(),text) if x)
+    await state.update_data(symptoms=combined)
     if data.get("mode"):
         await message.answer("✅ Дополнительные симптомы добавлены. Теперь отправь файл; отмена — /cancel.")
     else:
@@ -4092,6 +4141,29 @@ async def miniapp_entry(message,state):
 @router.callback_query()
 async def stale_button(callback: CallbackQuery):
     await callback.answer("Кнопка устарела. Открой нужный раздел заново.", show_alert=True)
+
+
+@router.message(StateFilter(None), F.audio | F.voice | F.video | F.video_note | F.photo | F.document)
+async def diagnosis_idle_media(message: Message, state: FSMContext, bot: Bot):
+    caption=clean(getattr(message,"caption",None),800)
+    warnings=critical_warnings(caption)
+    if warnings:
+        return await message.answer(driver.first_action(caption,warnings)+"\n\nФайл не обработан. Экстренная подсказка бесплатная, лимит не списан.",reply_markup=main_keyboard())
+    media=extract_media(message)
+    if not media or media[2] not in ALLOWED_SUFFIXES:
+        return await message.answer("Для диагностики пришли аудио, видео или фото до 20 МБ.",reply_markup=main_keyboard())
+    if media[3] is not None and not 0<media[3]<=MAX_MEDIA_BYTES:
+        return await message.answer("Нужен непустой файл до 20 МБ. Лимит не списан.",reply_markup=main_keyboard())
+    await state.clear()
+    car=selected_car(message.from_user.id)
+    if not car:
+        await state.set_state(Diagnosis.vehicle)
+        return await diagnosis_vehicle_media(message,state)
+    # An unsolicited attachment has not gone through the provider notice.
+    # Audio stays local; photos still require the existing explicit consent.
+    await state.update_data(car_id=car["id"],car_snapshot=driver.vehicle_snapshot(car),symptoms="",photo_ok=False,external=False)
+    await state.set_state(Diagnosis.media)
+    return await save_diagnosis(message,state,bot)
 
 
 @router.message(F.chat.type == "private")
