@@ -97,7 +97,7 @@ class ProductJourney(unittest.IsolatedAsyncioTestCase):
         await m.diagnosis_once(self.msg,self.state)
         self.assertEqual((await self.state.get_data())["mode"],m.BTN_PHOTO)
         self.assertTrue((await self.state.get_data())["photo_ok"])
-        self.assertIn("внешнему сервису",self.msg.answer.await_args.args[0])
+        self.assertIn("партнёру по обработке данных",self.msg.answer.await_args.args[0])
 
     async def test_obd_without_garage_can_use_temporary_vehicle(self):
         self.use_uid(2);await m.obd_start(self.msg,self.state)
