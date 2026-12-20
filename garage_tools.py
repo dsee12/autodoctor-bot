@@ -21,7 +21,7 @@ import media_tools
 
 MAX_MEDIA=20*1024*1024
 MAX_CAR_PHOTO=5*1024*1024
-TOOL_ACTIONS={'guide','limits','book','lights','car_photo','report'}
+TOOL_ACTIONS={'guide','limits','book','lights','car_photo','report','history_page'}
 
 
 def init(conn):
@@ -89,6 +89,55 @@ def service_book(conn,uid,cid,offset):
         WHERE user_id=? AND car_id=? ORDER BY date DESC,id DESC LIMIT 16 OFFSET ?''',(uid,cid,offset)).fetchall()
     records=[dict(date=str(r[0] or '')[:10],title=str(r[1] or '')[:120],detail=str(r[2] or '')[:500],mileage=str(r[3] or '')[:24],amount=r[4],currency=r[5]) for r in rows[:15]]
     return {'records':records,'next':offset+15 if len(rows)>15 and offset<10000 else None,'car':car['id']}
+
+
+def history_page(conn,uid,cid,category="all",query="",cursor=None):
+    """Private, server-side journal search with stable keyset pagination.
+
+    Search is literal Unicode text, not an SQL wildcard. Every record source
+    is scoped by UID and car, including when a client supplies a forged cursor.
+    """
+    owned(conn,uid,cid)
+    kinds=("service","diag","fuel")
+    if category not in ("all",*kinds):raise ValueError("Выбери тип записей.")
+    query=clean_text(query,120)
+    if re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}",query):
+        day,month,year=query.split(".");query=f"{year}-{month}-{day}"
+    def folded(value):return plain(value).casefold().replace("ё","е")
+    query=folded(query)
+    if cursor is None:
+        before=(None,"",0)
+    elif (isinstance(cursor,list) and len(cursor)==3 and isinstance(cursor[0],str)
+          and len(cursor[0])<=64 and cursor[1] in kinds and type(cursor[2]) is int and 0<cursor[2]<2**53):
+        before=tuple(cursor)
+    else:raise ValueError("Страница устарела. Начни поиск заново.")
+    conn.create_function("ad_fold",1,folded,deterministic=True)
+    records=conn.execute("""WITH entries(kind,stamp,id,title,detail,amount,currency,km) AS (
+        SELECT 'service',coalesce(substr(date,1,64),''),id,title,details,cost_minor,currency,mileage
+          FROM service_records WHERE user_id=? AND car_id=?
+        UNION ALL SELECT 'diag',coalesce(substr(created_at,1,64),''),id,symptoms,analysis,NULL,NULL,NULL
+          FROM diagnostics WHERE user_id=? AND car_id=?
+        UNION ALL SELECT 'fuel',coalesce(substr(created,1,64),''),id,'Заправка',
+          (CASE WHEN full=1 THEN 'Полный бак' ELSE 'Частичная заправка' END)||' · '||(ml/1000.0)||' л',
+          cost_minor,currency,km FROM fuel_records WHERE uid=? AND car_id=?
+        )
+        SELECT * FROM entries WHERE (?='all' OR kind=?)
+          AND (?='' OR instr(ad_fold(coalesce(title,'')||' '||coalesce(detail,'')||' '||stamp),?)>0)
+          AND (? IS NULL OR (stamp,kind,id)<(?,?,?))
+        ORDER BY stamp DESC,kind DESC,id DESC LIMIT 16""",
+        (uid,cid,uid,cid,uid,cid,category,category,query,query,before[0],*before)).fetchall()
+    result=[]
+    for row in records[:15]:
+        detail=plain(row["detail"])
+        raw=str(row["km"] if row["km"] is not None else "").strip()
+        km=int(re.sub(r"[ \u00a0\u202f]","",raw)) if re.fullmatch(r"(?:[0-9]{1,7}|[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,2})",raw) else None
+        if km is not None and not 0<=km<=3000000:km=None
+        currency=row["currency"] if row["currency"] in ("RUB","EUR","USD") else None
+        amount=row["amount"] if currency and type(row["amount"]) is int and row["amount"]>=0 else None
+        result.append(dict(kind=row["kind"],date=row["stamp"][:10],title=str(row["title"] or "")[:200],
+                           detail=detail[:6000],truncated=len(detail)>6000,mileage=km,currency=currency,amount=amount))
+    last=records[14] if len(records)>15 else None
+    return {"records":result,"next":[last["stamp"],last["kind"],last["id"]] if last is not None else None}
 
 
 def _report_pdf(conn,uid,cid):
@@ -199,9 +248,8 @@ class DiagnosticEngine:
         if kind not in ('text','sound','photo') or not isinstance(operation,str) or not re.fullmatch(r'[0-9a-f]{32}',operation):raise ValueError('Неверный запрос.')
         if type(external) is not bool:raise ValueError('Укажи согласие на обработку.')
         symptoms=clean_text(symptoms)
-        if kind=='text' and (path is not None or len(symptoms)<3):raise ValueError('Опиши симптом хотя бы одним словом.')
+        if kind=='text' and (path is not None or driver.needs_symptom_detail(symptoms)):raise ValueError('Опиши конкретный симптом. Лимит не списан.')
         if kind!='text' and path is None:raise ValueError('Выбери файл.')
-        if kind=='photo' and not external:raise ValueError('Для распознавания фото требуется отдельное согласие на передачу уменьшенного снимка сервису анализа.')
         fingerprint=hashlib.sha256(json.dumps([cid,kind,symptoms,external,digest],ensure_ascii=True,separators=(',',':')).encode()).hexdigest()
         with self.db() as conn:
             car=owned(conn,uid,cid)
@@ -210,6 +258,7 @@ class DiagnosticEngine:
         warnings=self.critical(symptoms)
         if warnings:
             return {'critical':True,'analysis':plain(driver.first_action(symptoms,warnings)),'saved':False,**self.limits(uid)}
+        if kind=='photo' and not external:raise ValueError('Для распознавания фото требуется отдельное согласие на передачу уменьшенного снимка сервису анализа.')
         self.validate_vehicle(car,symptoms)
         if self.limits(uid)['limits'][kind]<=0 and not (kind=='text' and self.bonus_balance(uid)>0):raise ValueError('Дневной лимит этого вида проверок исчерпан.')
         image=None;measurement='';features=None;note=''
@@ -228,8 +277,10 @@ class DiagnosticEngine:
         # Commit with the SAME chat usage counter, bonuses and referral rules.
         # Do not keep raw web media. The sound measurements/history are sufficient.
         with self.db() as conn:
-            conn.execute('BEGIN IMMEDIATE');owned(conn,uid,cid)
+            conn.execute('BEGIN IMMEDIATE')
+            current=conn.execute('SELECT * FROM cars WHERE user_id=? AND id=?',(uid,cid)).fetchone()
             prior=self._prior(conn,uid,operation,fingerprint)
+            if not prior:driver.assert_same_vehicle(car,current)
             if prior:result=prior
             else:
                 day=datetime.now(timezone.utc).date().isoformat();limit=self.allowance(uid,kind)
@@ -254,6 +305,7 @@ def perform_tool(conn,uid,data,engine=None):
         if not engine:raise ValueError('Диагностика пока доступна в чате.')
         return engine.guide(conn,uid,cid,data)
     if action=='book':return service_book(conn,uid,cid,data.get('offset',0))
+    if action=='history_page':return history_page(conn,uid,cid,data.get('category','all'),data.get('query',''),data.get('cursor'))
     if action=='car_photo':return car_photo(conn,uid,cid)
     if action=='report':return {'pdf':base64.b64encode(report_pdf(conn,uid,cid)).decode()}
     raise ValueError('Неизвестный инструмент.')

@@ -7,7 +7,7 @@ import tempfile
 from contextlib import closing
 
 DATABASES = ("autodoctor.db", "autodoctor.db.payments.db")
-RELEASE = "20261220-garage-edge"
+RELEASE = "20261221-garage-max"
 
 
 def checked(path):

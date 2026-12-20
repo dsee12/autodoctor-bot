@@ -52,37 +52,39 @@ def measure(samples):
         return "Слишком короткая запись. Нужно от 2 секунд."
     if not np.all(np.isfinite(samples)):
         return "Запись содержит некорректные данные."
+    if np.mean(abs(samples) > .995) > .01:
+        return "Перегрузка микрофона. Пришли уже имеющуюся запись без перегрузки. Не воспроизводи шум специально."
+    # Remove a constant recorder bias. A silent track with DC offset is not sound.
+    samples=samples-np.mean(samples)
     if np.sqrt(np.mean(samples**2)) < .003:
         return "Слишком тихо для оценки спектра."
-    if np.mean(abs(samples) > .995) > .01:
-        return "Перегрузка микрофона. Запиши звук с большего расстояния."
     frames = samples[:len(samples)//1600*1600].reshape(-1,1600)
     power = abs(np.fft.rfft(frames*np.hanning(1600)))**2
     power[:,:4] = 0  # reject DC / very-low-frequency handling noise
-    spectrum = np.median(power,axis=0)
+    levels = np.sqrt(np.mean(frames**2,axis=1))
+    # Silence must not dominate the median FFT or turn a clean tone into a
+    # misleading 0 Hz peak. Require an adequate audible portion first.
+    active=levels>=max(.003,float(np.percentile(levels,90))*.05)
+    if np.count_nonzero(active)<20:
+        return "Полезного звука меньше двух секунд. Пришли уже имеющуюся более длинную запись."
+    if np.mean(active)<.5:
+        return "Большая часть записи слишком тихая для устойчивой оценки. Пришли уже имеющуюся запись с более отчётливым звуком."
+    spectrum = np.median(power[active],axis=0)
     peak = int(spectrum.argmax())
     summary = f"Измерено {len(frames)/10:.1f} с. "
     # Pooled spectral energy (10 Hz bins); compare observable frequency bands only.
-    bands = (np.sum(power[:,4:30]),np.sum(power[:,30:150]),np.sum(power[:,150:]))
+    bands = (np.sum(power[active,4:30]),np.sum(power[active,30:150]),np.sum(power[active,150:]))
     band_names = ("40–300 Гц (низкие частоты)","300–1500 Гц (средние частоты)",
                   "1500–8000 Гц (высокие частоты)")
     total = sum(bands)
     if total > 0 and max(bands)/total >= .55:
         summary += "Преобладает диапазон " + band_names[int(np.argmax(bands))] + ". "
-    levels = np.sqrt(np.mean(frames**2,axis=1))
-    # A short loud fragment in an otherwise quiet recording isn't sufficient
-    # for representative measurements; no diagnosis/quota for unusable audio.
-    active=levels>=max(.003,float(np.percentile(levels,90))*.05)
-    if np.count_nonzero(active)<20:
-        return "Полезного звука меньше двух секунд. Пришли уже имеющуюся более длинную запись."
-    if np.mean(active)<.35:
-        return "Большая часть записи слишком тихая для устойчивой оценки. Пришли уже имеющуюся запись с более отчётливым звуком."
     low,high = np.percentile(levels,[10,90])
     if high > max(low,.003)*4:
         summary += "Уровень звука заметно меняется. "
     if not np.isfinite(total) or total < 1e-10:
         return "Не удалось выделить полезный спектр."
-    stable = float(np.mean(abs(power.argmax(axis=1)-peak)<=2))
+    stable = float(np.mean(abs(power[active].argmax(axis=1)-peak)<=2))
     peak_fraction=float(spectrum[peak]/max(spectrum.sum(),1e-12))
     ratios=[float(b/total*100) for b in bands]
     positive=spectrum[4:]+1e-12

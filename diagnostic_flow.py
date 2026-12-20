@@ -38,15 +38,23 @@ def looks_like_symptom(text):
     return bool(_SYMPTOM.search(str(text or "")))
 
 
+def vehicle_heading(raw):
+    # Apply the same harmless conversational prefix normalization before both
+    # ambiguity detection and parsing. Do not remove negation.
+    return re.sub(r"^(?:у меня(?: машина| авто)?|у друга(?: машина| авто)?|моя машина|автомобиль|машина|авто|это)\s*[:—-]?\s+","",raw,flags=re.I)
+
+
 def ambiguous_vehicle(text):
     matches=list(_VAZ_MENTION.finditer(str(text or "")))
     if len({m.group(1) for m in matches})>1 or any(re.search(r"\bне\s*$",str(text)[:m.start()],re.I) for m in matches):
         return True
-    raw=" ".join(str(text or "").strip().split())
-    if _PREFIX.match(raw):
+    raw=vehicle_heading(" ".join(str(text or "").strip().split()))
+    prefix=_PREFIX.match(raw)
+    if prefix:
+        if matches and BRANDS[prefix.group(1).casefold()]!="ВАЗ":return True
         symptom=_SYMPTOM.search(raw)
         heading=raw[:symptom.start()] if symptom else raw
-        return bool(re.search(r"\bили\b|\s/\s",heading,re.I))
+        return bool(re.search(r"\b(?:или|либо|vs)\b|\s/\s",heading,re.I))
     # A model shared by different makes (e.g. Niva, Logan, X50) requires
     # the user's confirmation of the make, never the active garage car.
     cut=re.search(r"[,;]|\s[—–]\s",raw)
@@ -93,7 +101,7 @@ def parse_vehicle(text,vehicle_entry=False):
     raw=" ".join(str(text or "").strip().split())
     if not raw:return None
     if ambiguous_vehicle(raw):return None
-    raw=re.sub(r"^(?:у меня(?: машина| авто)?|у друга(?: машина| авто)?|моя машина|автомобиль|машина|авто|это)\s*[:—-]?\s+","",raw,flags=re.I)
+    raw=vehicle_heading(raw)
     mention=_VAZ_MENTION.search(raw)
     if mention:
         rest=" ".join(x.strip(" ,;:.—–-") for x in (raw[:mention.start()],raw[mention.end():]) if x.strip(" ,;:.—–-"))
@@ -163,6 +171,35 @@ def vehicle_details(make,model,symptoms):
 
 def matches_vehicle(car,make,model,year=""):
     return car_identity(car)==identity(make,model) and (not year or str(car["year"] or "").strip()==year)
+
+
+class VehicleChanged(ValueError):
+    """The owner changed the analyzed vehicle in another session."""
+
+
+def vehicle_snapshot(car):
+    """Only non-sensitive identity fields needed for a pending diagnostic."""
+    if car is None or car["id"] is None:return None
+    return {field:car[field] for field in ("id","name","make","model","year","engine")}
+
+
+def assert_same_vehicle(before, after):
+    """Revalidate the analyzed car before any quota charge or history insert.
+    A mileage or friendly-name change on a complete car is harmless.
+    """
+    def signature(car):
+        if car is None:return None
+        return (car["id"],car_identity(car) or (key(car["make"]),key(car["model"]),key(car["name"])),
+                key(car["year"]),key(car["engine"]))
+    if after is None or signature(before)!=signature(after):
+        raise VehicleChanged("Автомобиль изменён или удалён во время проверки. Открой актуальную карточку и начни заново. Лимит не списан.")
+
+
+def needs_symptom_detail(text):
+    """Only reject empty or explicitly non-informative messages, not rare symptoms."""
+    value=" ".join(str(text or "").casefold().replace("ё","е").split()).strip(" .,!?:;—-")
+    if len(value)<3 or not any(c.isalnum() for c in value):return True
+    return bool(re.fullmatch(r"(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|помоги(?:те)?|помогите пожалуйста|что делать|не знаю|не понимаю|проверь(?: машину| авто)?|диагностика|машина|авто|автомобиль|все плохо|проблема|сломалась машина)",value))
 
 
 def extra_critical(text):
