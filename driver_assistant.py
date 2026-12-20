@@ -40,7 +40,7 @@ def start_reaction(text):
     return None
 
 def is_start(text):
-    return bool(re.search(r"стартер|не\s+(?:завод|запуска|крут)\w*|не запуст",norm(text)))
+    return bool(re.search(r"стартер|не\s+(?:завод|запуска|крут)\w*|не запуст|щелч\w*\s+при\s+запуск|при\s+запуск\w*\s+(?:част\w*\s+)?щелч",norm(text)))
 
 def next_question(text,asked=()):
     low=norm(text); asked=set(asked)
