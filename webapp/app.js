@@ -182,21 +182,23 @@ function renderCosts(){
   const cycles=stats.fuelCycles||[],highest=Math.max(0,...cycles.map(x=>x[1]));
   renderChart($("fuel-chart"),cycles.map(x=>row(number.format(x[0]),number.format(x[1])+" л/100 км",[[x[1],"fuel-bar"]],highest)),"Нужны минимум две полные заправки с разным пробегом.");
 }
+function historyRow(r){
+  const item=el("div","list-row"),content=el("div","list-content");
+  item.append(el("div","list-badge",r.kind==="diag"?"Д":r.kind==="fuel"?"АЗС":"ТО"));
+  content.append(el("strong","",r.title||(r.kind==="diag"?"Диагностика":r.kind==="fuel"?"Заправка":"Обслуживание")));
+  const meta=[displayDate(r.date),r.mileage==null?null:formatKm(r.mileage),r.amount==null||!r.currency?null:money(r.amount,r.currency)].filter(Boolean).join(" · ");
+  content.append(el("small","",meta));
+  if(r.detail){const details=el("details");details.append(el("summary","","Подробности"),el("p","",r.detail));if(r.truncated)details.append(el("p","muted","Показано начало длинной записи. Полный текст доступен в чате."));content.append(details);}
+  item.append(content);return item;
+}
 function renderHistory(){
   const filter=$("history-filter").value;
   const query=$("history-search").value.trim().toLocaleLowerCase("ru-RU");
   const rows=(model?.history||[]).filter(r=>(filter==="all"||filter===r.kind)&&(!query||[r.title,r.detail,r.date,displayDate(r.date)].some(x=>String(x||"").toLocaleLowerCase("ru-RU").includes(query))));
-  if(!rows.length)return empty($("history-list"),query||filter!=="all"?"Ничего не найдено. Измени фильтр или запрос.":"Записей пока нет.");
-  replace($("history-list"),...rows.map(r=>{
-    const item=el("div","list-row"),content=el("div","list-content");
-    item.append(el("div","list-badge",r.kind==="diag"?"Д":r.kind==="fuel"?"АЗС":"ТО"));
-    content.append(el("strong","",r.title|| (r.kind==="diag"?"Диагностика":r.kind==="fuel"?"Заправка":"Обслуживание")));
-    const meta=[displayDate(r.date),r.mileage===null?null:formatKm(r.mileage),r.amount===null||!r.currency?null:money(r.amount,r.currency)].filter(Boolean).join(" · ");
-    content.append(el("small","",meta));
-    if(r.detail){const details=el("details");details.append(el("summary","","Подробности"),el("p","",r.detail));content.append(details);}
-    item.append(content);return item;
-  }));
+  if(!rows.length)return empty($("history-list"),query||filter!=="all"?"Не найдено среди последних записей. Открой весь журнал для полного поиска.":"Записей пока нет.");
+  replace($("history-list"),...rows.map(historyRow));
 }
+
 function render(){
   const car=selected();show("no-cars",!car);show("workspace",!!car);show("no-session",false);
   if(!car){syncBack();return;}
