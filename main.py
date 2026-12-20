@@ -25,6 +25,7 @@ import sound_diagnostics
 PROCESS_STARTED = time.monotonic()
 LAST_BACKGROUND_OK = None
 import miniapp
+import garage_tools
 MINIAPP_READY = False
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
@@ -1058,6 +1059,78 @@ def extract_media(message: Message):
     return None
 
 
+async def build_diagnosis_analysis(uid, car, symptoms, warnings, image=None, measurement="", sound_features=None, note="", external=True):
+    """One analysis pipeline for Telegram and the authenticated Mini App."""
+    first=driver.first_action(symptoms,warnings)
+    analysis = None
+    if external and not warnings and (symptoms or image):
+        analysis = await analyze_with_groq(symptoms, car, image, measurement)
+    if image and not analysis and not warnings:
+        raise ValueError("📸 Распознавание фото сейчас недоступно. "
+                         "Лимит не списан; попробуй позже, опиши значок или выбери его вручную в разделе «Индикаторы».")
+    if isinstance(analysis,assistant_rules.PanelResult):
+        if not analysis.usable:
+            raise ValueError(str(analysis)+" Лимит не списан.")
+    elif analysis:
+        codes = dtc_report(symptoms)
+        analysis = first + "\n\n" + analysis + ("\n\n"+codes if codes else "")
+    elif symptoms:
+        analysis = analyze_symptoms(symptoms)
+    else:
+        analysis = (first+"\n\nПо измерению звука нельзя установить причину поломки. "
+                    "В следующем обращении добавь в подпись, где и когда уже был слышен шум, "
+                    "менялся ли он раньше при разгоне или прогреве, и есть ли другие симптомы. Не повторяй симптом специально.")
+    if sound_features:
+        local_sound = "<b>🎙 Разбор звука</b>\n"+esc(sound_diagnostics.triage(sound_features,symptoms))
+        if not symptoms:
+            analysis=first+"\n\n"+local_sound
+        elif analysis.startswith(first):
+            analysis=first+"\n\n"+local_sound+analysis[len(first):]
+        else:
+            analysis=first+"\n\n"+local_sound+"\n\n"+analysis
+    if not warnings and not isinstance(analysis,assistant_rules.PanelResult):
+        direction=assistant_rules.start_direction(symptoms)
+        if direction:analysis += "\n\n<b>По твоим уточнениям</b>\n"+esc(direction)
+        analysis += "\n\n<b>Что можно сделать самостоятельно (без ремонта)</b>\n"+esc(assistant_rules.safe_checklist(symptoms))
+    # Useful even if the external model is unavailable. Specific guidance is
+    # only shown for a matching documented year and model; market is visible.
+    if not isinstance(analysis,assistant_rules.PanelResult):
+        try:
+            matched=find_vehicle_issues(DB_PATH,car,symptoms,limit=10)
+            documented=[r for r in matched if r["evidence_type"]=="manual"][:2]
+            technical=[r for r in matched if r["confidence"]=="conditional"][:1]
+        except sqlite3.Error:
+            documented=[];technical=[]
+        if technical:
+            record=technical[0]
+            scope="; ".join(v for v in (record["engine"],record["transmission"],record["market"]) if v)
+            analysis += ("\n\n<b>Дополнительная проверка по модификации</b>\n"
+                         "Это документированный пример, не диагноз. Проверить модельный год, рынок, VIN и комплектацию.\n"
+                         +esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(scope)+").")
+        if documented:
+            analysis += "\n\n<b>По справочнику этой модели (не диагноз)</b>\nСверь поколение, рынок и комплектацию с руководством своей машины."
+            for record in documented:
+                analysis += "\n• "+esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(record["market"])+")."
+    if note:
+        analysis += "\n\n" + esc(note)
+    if sound_features and car["id"] is not None:
+        with db() as conn:
+            earlier=acoustics.previous(conn,uid,car["id"])
+            similar=acoustics.personal_repair_match(conn,uid,car["id"],sound_features,symptoms)
+        if similar:
+            analysis += "\n\n"+esc(similar)
+        comparison=acoustics.comparison(sound_features,earlier)
+        if comparison:
+            analysis += "\n\n"+esc(comparison)
+    previous, service = diagnostic_history(uid, car["id"], symptoms) if car["id"] is not None else ([],None)
+    context = diagnostic_history_note(previous, service)
+    if context:
+        analysis += "\n\n" + context
+    analysis = "🚗 <b>" + esc(diagnosis_car_title(car)) + "</b>\n" + analysis
+
+    return analysis
+
+
 async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
     uid = message.from_user.id
@@ -1146,71 +1219,10 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
         else:
             await message.answer("🔎 Проверяю данные для " + esc(car_label(car)) + "…")
 
-        analysis = None
-        if not warnings and (symptoms or image):
-            analysis = await analyze_with_groq(symptoms, car, image, measurement)
-        if image and not analysis and not warnings:
-            return await message.answer("📸 Распознавание фото сейчас недоступно. "
-                                        "Лимит не списан; попробуй позже, опиши значок или выбери его вручную в разделе «Индикаторы».")
-        if isinstance(analysis,assistant_rules.PanelResult):
-            if not analysis.usable:
-                return await message.answer(str(analysis)+" Лимит не списан.")
-        elif analysis:
-            codes = dtc_report(symptoms)
-            analysis = first + "\n\n" + analysis + ("\n\n"+codes if codes else "")
-        elif symptoms:
-            analysis = analyze_symptoms(symptoms)
-        else:
-            analysis = (first+"\n\nПо измерению звука нельзя установить причину поломки. "
-                        "В следующем обращении добавь в подпись, где и когда уже был слышен шум, "
-                        "менялся ли он раньше при разгоне или прогреве, и есть ли другие симптомы. Не повторяй симптом специально.")
-        if sound_features:
-            local_sound = "<b>🎙 Разбор звука</b>\n"+esc(sound_diagnostics.triage(sound_features,symptoms))
-            if not symptoms:
-                analysis=first+"\n\n"+local_sound
-            elif analysis.startswith(first):
-                analysis=first+"\n\n"+local_sound+analysis[len(first):]
-            else:
-                analysis=first+"\n\n"+local_sound+"\n\n"+analysis
-        if not warnings and not isinstance(analysis,assistant_rules.PanelResult):
-            direction=assistant_rules.start_direction(symptoms)
-            if direction:analysis += "\n\n<b>По твоим уточнениям</b>\n"+esc(direction)
-            analysis += "\n\n<b>Что можно сделать самостоятельно (без ремонта)</b>\n"+esc(assistant_rules.safe_checklist(symptoms))
-        # Useful even if the external model is unavailable. Specific guidance is
-        # only shown for a matching documented year and model; market is visible.
-        if not isinstance(analysis,assistant_rules.PanelResult):
-            try:
-                matched=find_vehicle_issues(DB_PATH,car,symptoms,limit=10)
-                documented=[r for r in matched if r["evidence_type"]=="manual"][:2]
-                technical=[r for r in matched if r["confidence"]=="conditional"][:1]
-            except sqlite3.Error:
-                documented=[];technical=[]
-            if technical:
-                record=technical[0]
-                scope="; ".join(v for v in (record["engine"],record["transmission"],record["market"]) if v)
-                analysis += ("\n\n<b>Дополнительная проверка по модификации</b>\n"
-                             "Это документированный пример, не диагноз. Проверить модельный год, рынок, VIN и комплектацию.\n"
-                             +esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(scope)+").")
-            if documented:
-                analysis += "\n\n<b>По справочнику этой модели (не диагноз)</b>\nСверь поколение, рынок и комплектацию с руководством своей машины."
-                for record in documented:
-                    analysis += "\n• "+esc(record["known_issue"])+" "+esc(record["checks"])+" ("+esc(record["market"])+")."
-        if note:
-            analysis += "\n\n" + esc(note)
-        if sound_features and car["id"] is not None:
-            with db() as conn:
-                earlier=acoustics.previous(conn,uid,car["id"])
-                similar=acoustics.personal_repair_match(conn,uid,car["id"],sound_features,symptoms)
-            if similar:
-                analysis += "\n\n"+esc(similar)
-            comparison=acoustics.comparison(sound_features,earlier)
-            if comparison:
-                analysis += "\n\n"+esc(comparison)
-        previous, service = diagnostic_history(uid, car["id"], symptoms) if car["id"] is not None else ([],None)
-        context = diagnostic_history_note(previous, service)
-        if context:
-            analysis += "\n\n" + context
-        analysis = "🚗 <b>" + esc(diagnosis_car_title(car)) + "</b>\n" + analysis
+        try:
+            analysis=await build_diagnosis_analysis(uid,car,symptoms,warnings,image,measurement,sound_features,note)
+        except ValueError as exc:
+            return await message.answer(str(exc))
 
         # The quota check and history write must be one atomic transaction.
         limit = allowance(uid, kind)
@@ -2371,6 +2383,7 @@ async def cmd_start(message: Message, state: FSMContext):
         if entry=="garage_add":return await add_car(message,state)
         if entry=="garage_road":return await road_help(message)
         if entry=="garage_limits":return await my_limits(message,state)
+        if entry=="garage_pdf":return await workshop_pdf(message,uid)
     if uid and uid == admin_id():
         await message.answer("Управление ботом — /admin")
     elif can_support(uid):
@@ -3192,6 +3205,18 @@ async def workshop_report(message, uid):
     report=re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", report)
     await message.answer_document(BufferedInputFile(report.encode("utf-8"), filename="AutoDoctor_report.txt"),
         caption="📄 Отчёт для передачи мастеру. Проверь текст перед пересылкой: в нём могут быть личные сведения из твоих записей.")
+
+
+async def workshop_pdf(message,uid):
+    car=selected_car(uid)
+    if not car:return await message.answer("Сначала выбери автомобиль в гараже.")
+    try:
+        def make_pdf():
+            with db() as conn:return garage_tools.report_pdf(conn,uid,car["id"])
+        pdf=await asyncio.to_thread(make_pdf)
+    except Exception:
+        return await message.answer("PDF сейчас недоступен. Текстовый отчёт — /report.")
+    await message.answer_document(BufferedInputFile(pdf,filename="AutoDoctor_report.pdf"),caption="Проверь данные перед передачей мастеру. Это предварительный отчёт, не диагноз.")
 
 
 async def estimate_start(message, state):
@@ -4150,7 +4175,8 @@ async def main():
 
     web_runner=None
     try:
-        web_runner=await miniapp.start(token,db,lambda uid:allowance(uid,"cars"))
+        web_engine=garage_tools.DiagnosticEngine(db,allowance,bonus_balance,critical_warnings,build_diagnosis_analysis,MEDIA_SLOTS)
+        web_runner=await miniapp.start(token,db,lambda uid:allowance(uid,"cars"),web_engine)
         MINIAPP_READY=web_runner is not None
     except Exception as exc:
         logger.warning("Цифровой гараж не запущен (%s)",type(exc).__name__)
