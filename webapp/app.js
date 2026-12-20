@@ -30,16 +30,34 @@ function connectState(){
 function showChatFallback(url){$("chat-fallback-link").href=url;show("chat-fallback",true);}
 function offerChatFallback(){try{$("chat-fallback").scrollIntoView({block:"start"});$("chat-fallback-link").focus();}catch{scrollTop();}}
 function chat(action){
-  if(busy||expired)return false;
+  // Only an explicit chat action may leave the Mini App. Never close an open
+  // form or tool (the tool's own explicit chat button first closes its sheet).
+  if(busy||expired||$("edit-dialog").open||$("tool-dialog").open)return false;
   if(!["diagnose","sound","photo","obd","add","road","limits","pdf","history"].includes(action))return false;
   const url="https://t.me/autodoctor1_bot?start=garage_"+action;
   rememberTab();needsView=true;showChatFallback(url);
-  try{if(tg?.openTelegramLink){tg.openTelegramLink(url);return true;}}catch{}
-  // Keep the real, fixed deep link available if a legacy client cannot navigate.
-  offerChatFallback();
-  return false;
+  let legacyAutoClose=false;
+  try{legacyAutoClose=typeof tg?.isVersionAtLeast==="function"&&!tg.isVersionAtLeast("7.0");}catch{}
+  try{
+    if(typeof tg?.openTelegramLink!=="function"){offerChatFallback();return false;}
+    tg.openTelegramLink(url);
+  }catch{offerChatFallback();return false;}
+  // Since Telegram Bot API 7.0 opening a Telegram link no longer closes
+  // the Mini App. Request closure only after handing over the deep link.
+  // Older clients already close it; avoid issuing an extra close there.
+  if(!legacyAutoClose){
+    try{if(typeof tg?.close==="function"){tg.close();return true;}}catch{}
+    // If closure is unavailable or fails, leave a usable manual fallback.
+    offerChatFallback();
+  }
+  return true;
 }
-function returnToChat(){rememberTab();needsView=true;try{if(tg?.close){tg.close();return;}}catch{}showChatFallback("https://t.me/autodoctor1_bot");offerChatFallback();}
+function returnToChat(){
+  if($("edit-dialog").open||$("tool-dialog").open)return;
+  rememberTab();needsView=true;try{if(tg?.close){tg.close();return;}}catch{}
+  if($("chat-fallback").hidden)showChatFallback("https://t.me/autodoctor1_bot");
+  offerChatFallback();
+}
 function localToday(){return model?.today||new Date().toISOString().slice(0,10);}
 function resetExpired(){model=null;show("workspace",false);show("no-cars",false);show("no-session",true);show("retry-view",false);show("chat-fallback",false);connectState();syncBack();}
 
