@@ -54,6 +54,7 @@ import driver_assistant as assistant_rules
 
 from aiogram.types import (
     BotCommand,
+    MenuButtonWebApp,
     WebAppInfo,
     CallbackQuery,
     ErrorEvent,
@@ -2385,6 +2386,7 @@ async def cmd_start(message: Message, state: FSMContext):
         if entry=="garage_road":return await road_help(message)
         if entry=="garage_limits":return await my_limits(message,state)
         if entry=="garage_pdf":return await workshop_pdf(message,uid)
+        if entry=="garage_history":return await show_history(message,uid)
     if uid and uid == admin_id():
         await message.answer("Управление ботом — /admin")
     elif can_support(uid):
@@ -4127,6 +4129,29 @@ async def on_error(event: ErrorEvent):
 
 # ──────────────────────────── Запуск ────────────────────────────
 
+async def configure_garage_menu(bot: Bot, url: str) -> bool:
+    """Set the persistent Telegram menu shortcut without exposing the token.
+
+    A menu API error is nonfatal: /app and the chat remain available. No
+    per-chat override, polling change, or database write is necessary.
+    """
+    if not url or url != miniapp.app_url():
+        return False
+    try:
+        desired = MenuButtonWebApp(text="Гараж", web_app=WebAppInfo(url=url))
+        async with asyncio.timeout(12):
+            current = await bot.get_chat_menu_button()
+            if isinstance(current, MenuButtonWebApp) and current.text == desired.text and current.web_app.url == url:
+                return True
+            if not await bot.set_chat_menu_button(menu_button=desired):
+                return False
+        logger.info("Постоянная кнопка гаража настроена.")
+        return True
+    except Exception as exc:
+        logger.warning("Не удалось настроить кнопку гаража (%s)", type(exc).__name__)
+        return False
+
+
 async def main():
     global MINIAPP_READY
     token = os.getenv("BOT_TOKEN")
@@ -4194,6 +4219,7 @@ async def main():
         logger.warning("Цифровой гараж не запущен (%s)",type(exc).__name__)
         MINIAPP_READY=False
     logger.info("АвтоДоктор запущен; цифровой гараж: %s","готов" if MINIAPP_READY else "не подключён")
+    menu_task = asyncio.create_task(configure_garage_menu(bot, miniapp.app_url())) if web_runner else None
     task = asyncio.create_task(reminders(bot))
     news_task = asyncio.create_task(broadcast_worker(bot))
     try:
@@ -4202,6 +4228,9 @@ async def main():
         task.cancel()
         news_task.cancel()
         await asyncio.gather(task,news_task,return_exceptions=True)
+        if menu_task:
+            menu_task.cancel()
+            await asyncio.gather(menu_task,return_exceptions=True)
         if relay_task:
             relay_task.cancel()
             await asyncio.gather(relay_task,return_exceptions=True)
