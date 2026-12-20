@@ -121,11 +121,11 @@ class AdvancedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_count,1)
         self.assertEqual(bot.send_message.await_args.args[0],12)
         await m.health_screen(self.msg)
-        self.assertIn("Диагностика (внешний сервис): 3",self.msg.answer.await_args.args[0])
+        self.assertIn("Диагностика: 3",self.msg.answer.await_args.args[0])
     async def test_panel_and_english(self):
         await m.advanced_screen(self.msg,self.state,1,"panelphoto")
         self.assertEqual(await self.state.get_state(),m.Diagnosis.media.state)
-        self.assertIn("внешнему сервису",self.msg.answer.await_args.args[0])
+        self.assertIn("партнёру по обработке данных",self.msg.answer.await_args.args[0])
         await m.advanced_screen(self.msg,self.state,1,"enlist:buy")
         self.assertIn("Used car inspection",self.msg.answer.await_args.args[0])
     def test_risk(self):
