@@ -1203,7 +1203,7 @@ async def save_diagnosis(message: Message, state: FSMContext, bot: Bot) -> None:
             if photo and not data.get("photo_ok"):
                 await state.update_data(photo_ok=True)
                 return await message.answer(
-                    "Для распознавания уменьшенная копия снимка будет передана внешнему сервису. "
+                    "Для распознавания уменьшенная копия снимка будет передана партнёру по обработке данных. "
                     "Убери лица, номера и документы. Если согласен, отправь снимок ещё раз. "
                     "Иначе выбери текстовый результат или /cancel.")
 
@@ -2815,9 +2815,9 @@ async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
         await state.set_state(Diagnosis.symptoms)
         if (await state.get_data()).get("requested_obd"):
             await state.update_data(requested_obd=False)
-            return await message.answer(f"🔌 <b>Коды OBD-II · {esc(diagnosis_car_title(car))}</b>\nНапиши код со сканера, например P0300, и добавь симптомы. Код не является окончательным диагнозом. Описание и параметры автомобиля могут обрабатываться внешним сервисом.",reply_markup=diagnostic_input_keyboard())
+            return await message.answer(f"🔌 <b>Коды OBD-II · {esc(diagnosis_car_title(car))}</b>\nНапиши код со сканера, например P0300, и добавь симптомы. Код не является окончательным диагнозом. Для уточнения результата описание и данные авто могут передаваться партнёру по обработке данных. Не присылай личные данные.",reply_markup=diagnostic_input_keyboard())
         return await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\nЧто случилось? Напиши как есть, например: «Не заводится» или «Стук спереди». Можно приложить запись или фото. Если известны коды агрегатов, допиши: «; двигатель: 2AR-FE; коробка: U760E».\n"
-                                    "Описание и параметры авто могут обрабатываться внешним сервисом. Не присылай личные данные и не переписывайся за рулём.",reply_markup=diagnostic_input_keyboard())
+                                    "Для уточнения результата описание и данные авто могут передаваться партнёру по обработке данных. Не присылай личные данные и не переписывайся за рулём.",reply_markup=diagnostic_input_keyboard())
     await state.set_state(Diagnosis.media)
     warnings=critical_warnings(symptoms)
     previous,service=([],None) if warnings or car["id"] is None else diagnostic_history(uid if uid is not None else message.from_user.id,car["id"],symptoms)
@@ -2828,7 +2828,7 @@ async def diagnosis_question(message,state,car,symptoms="",*,uid=None):
     prompt=f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n\n"+driver.first_action(symptoms,warnings)
     if adaptive:prompt+="\n\n<b>Один вопрос:</b> "+adaptive.text
     elif questions:prompt+="\n\n<b>Один вопрос:</b> "+questions[0]
-    if not warnings:prompt+="\n\nОтветь или сразу получи результат. Можно приложить существующую запись/фото. Для полного разбора описание может обрабатываться внешним сервисом."
+    if not warnings:prompt+="\n\nОтветь или сразу получи результат. Можно приложить существующую запись/фото. Для уточнения результата описание и данные авто могут передаваться партнёру по обработке данных."
     else:prompt+="\n\nЕсли уже в безопасности, нажми «Получить результат». Не воспроизводи симптом ради диагностики."
     return await message.answer(prompt,reply_markup=diagnostic_keyboard(adaptive.options if adaptive else ()))
 
@@ -2967,11 +2967,11 @@ async def diagnosis_media_prompt(message,state,car,mode):
     await state.set_state(Diagnosis.media)
     await state.update_data(car_id=car["id"],car_snapshot=driver.vehicle_snapshot(car),mode=mode,requested_media=mode,photo_ok=photo)
     prompt = ("Отправь чёткое фото детали или панели без номеров, документов и лиц. Если это панель, добавь подпись «Фото приборной панели». "
-              "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису для анализа."
+              "Отправляя снимок, ты соглашаешься передать его уменьшенную копию партнёру по обработке данных."
               if photo else "Пришли уже имеющиеся 5–20 секунд звука без музыки и речи. Не запускай двигатель и не вызывай неисправность ради записи. "
               "Подойдут голосовое, аудио или звуковая дорожка видео. Измерю частоты, доли энергии, всплески и повторение уровня; по одному звуку нельзя определить поломку.")
     await message.answer(f"🚗 <b>{esc(diagnosis_car_title(car))}</b>\n{prompt}\nДо 20 МБ. Можно добавить подпись. "
-                         "Описание и параметры авто могут обрабатываться внешним сервисом. "
+                         "Для уточнения результата описание и данные авто могут передаваться партнёру по обработке данных. "
                          +("Успешное обращение сохранится в истории." if car["id"] is not None else "Разбор без добавления машины не сохраняется в истории."),
                          reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=DIAG_CHANGE),KeyboardButton(text=BTN_CANCEL)]],resize_keyboard=True))
 
@@ -3009,7 +3009,7 @@ async def obd_start(message: Message,state: FSMContext):
                          "Напиши код или несколько кодов со сканера, например P0300 P0171, "
                          "и добавь симптомы. Если есть снимок панели или запись звука, можно приложить. "
                          "Код не является окончательным диагнозом. Действуют обычные лимиты диагностики; "
-                         "описание и параметры авто обрабатываются внешним сервисом.",
+                         "описание и данные авто могут передаваться партнёру по обработке данных.",
                          reply_markup=flow_keyboard())
 
 
@@ -3730,7 +3730,7 @@ async def indicator_screen(message,state,uid,key):
         await state.set_state(Diagnosis.media)
         await state.update_data(car_id=car["id"],mode=BTN_PHOTO,photo_ok=True,symptoms="Фото приборной панели: определить видимые индикаторы, их цвет и надписи.")
         return await message.answer("📸 Снимай только на безопасной стоянке. Отправь чёткое фото панели без VIN, номеров и лиц. Можно указать, какие символы остаются после запуска.\n"
-            "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису. Действует обычный лимит фото. Если распознавание недоступно, выбери символ вручную.",reply_markup=flow_keyboard())
+            "Отправляя снимок, ты соглашаешься передать его уменьшенную копию, описание и данные авто партнёру по обработке данных. Действует обычный лимит фото. Если распознавание недоступно, выбери символ вручную.",reply_markup=flow_keyboard())
     if key.startswith(("light:","enlight:")):
         en=key.startswith("enlight:")
         info=advanced.INDICATORS.get(key.split(":",1)[1])
@@ -3817,7 +3817,7 @@ async def vin_input(message,state):
         note_failure("vin")
         return await message.answer("Источник VIN сейчас недоступен. Повтори позже. Данные не получены.",reply_markup=advanced_keys([("← Инструменты","back")]))
     fields,complete=result
-    lines=["🔎 <b>Данные NHTSA vPIC</b>"]+[f"{esc(k)}: {esc(v)}" for k,v in fields]
+    lines=["🔎 <b>Расшифровка VIN</b>\nИсточник: NHTSA vPIC"]+[f"{esc(k)}: {esc(v)}" for k,v in fields]
     if not fields:
         lines.append("Источник не вернул сведений об автомобиле.")
     if not complete:
@@ -3974,7 +3974,7 @@ async def health_screen(message):
     last=snapshots[0].stem.removeprefix("snapshot-") if snapshots else "нет"
     import shutil
     free=shutil.disk_usage(DB_PATH.resolve().parent).free//(1024*1024)
-    labels={"analysis":"Диагностика (внешний сервис)","backup":"Копирование базы","handler":"Обработка событий","vin":"VIN-сервис","background":"Фоновые задачи"}
+    labels={"analysis":"Диагностика","backup":"Копирование базы","handler":"Обработка событий","vin":"VIN-сервис","background":"Фоновые задачи"}
     background_status=(f"{int((time.monotonic()-LAST_BACKGROUND_OK)/60)} мин назад" if LAST_BACKGROUND_OK is not None else "ещё не завершена")
     lines=["🛡 <b>Работоспособность и качество</b>",f"Бот отвечает · место на диске {free} МБ",
            f"Текущий процесс работает {int((time.monotonic()-PROCESS_STARTED)/60)} мин",f"Последняя успешная фоновая проверка: {background_status}",f"Последний локальный снимок БД: {last}",
@@ -4247,7 +4247,7 @@ async def main():
         BotCommand(command="app", description="Цифровой гараж"),
         BotCommand(command="soundlibrary", description="Мои измерения звука"),
         BotCommand(command="lights", description="Индикаторы приборной панели"),
-        BotCommand(command="vin", description="Расшифровка VIN (NHTSA)"),
+        BotCommand(command="vin", description="Расшифровка VIN"),
         BotCommand(command="parts", description="Запрос по запчастям"),
         BotCommand(command="checklist", description="Чек-листы водителя"),
         BotCommand(command="search", description="Поиск по истории"),
