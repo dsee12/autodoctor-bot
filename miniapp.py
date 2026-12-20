@@ -139,15 +139,15 @@ def mileage_points(conn,uid,cid):
 
 
 def plans(conn,uid,cid):
-    return conn.execute("""SELECT title,due,km FROM (
-        SELECT m.title,m.due,m.km FROM maintenance m JOIN cars c ON m.car_id=c.id
+    return conn.execute("""SELECT title,due,km,source,task_id FROM (
+        SELECT m.title,m.due,m.km,'l' source,m.car_id task_id FROM maintenance m JOIN cars c ON m.car_id=c.id
          WHERE c.user_id=? AND c.id=? AND coalesce(m.notified,0)<2
-        UNION ALL SELECT m.title,m.due,m.km FROM maintenance_tasks m JOIN cars c ON m.car_id=c.id
+        UNION ALL SELECT m.title,m.due,m.km,'n',m.id FROM maintenance_tasks m JOIN cars c ON m.car_id=c.id
          WHERE c.user_id=? AND c.id=? AND m.completed=0
         ) ORDER BY coalesce(due,'9999-12-31'),coalesce(km,3000001) LIMIT 20""",(uid,cid,uid,cid)).fetchall()
 
 
-def snapshot(conn,uid,requested=None):
+def snapshot(conn,uid,requested=None,car_limit=None):
     # Every query scopes by the verified UID. Never return file paths, IDs of other
     # users, bot credentials, raw payment records, support messages or VIN.
     rows=conn.execute("""SELECT c.*,s.selected_car_id FROM cars c
@@ -158,51 +158,101 @@ def snapshot(conn,uid,requested=None):
     selected=next((r for r in rows if r["id"]==r["selected_car_id"]),rows[0] if rows else None)
     if requested is not None:
         selected=next((r for r in rows if r["id"]==requested),None)
+    # Limits come from the same subscription-aware policy as the chat, never the client.
+    maximum=car_limit(uid) if car_limit else None
     if not selected:
-        return {"cars":cars,"selected":None}
+        return {"cars":cars,"selected":None,"carLimit":maximum,"today":datetime.now(timezone.utc).date().isoformat()}
     cid=selected["id"]
     months,costs=advanced.cost_history(conn,uid,cid)
     history=conn.execute("""SELECT kind,stamp,title,detail,amount,currency,km FROM (
         SELECT 'service' kind,date stamp,title,details detail,cost_minor amount,currency,mileage km,id
         FROM service_records WHERE user_id=? AND car_id=?
         UNION ALL SELECT 'diag',created_at,coalesce(symptoms,''),analysis,NULL,NULL,NULL,id
-        FROM diagnostics WHERE user_id=? AND car_id=?) ORDER BY stamp DESC,kind,id DESC LIMIT 24""",(uid,cid,uid,cid)).fetchall()
+        FROM diagnostics WHERE user_id=? AND car_id=?
+        UNION ALL SELECT 'fuel',created,'Заправка',CASE WHEN full=1 THEN 'Полный бак' ELSE 'Частичная заправка' END || ' · ' || (ml/1000.0) || ' л',cost_minor,currency,km,id
+        FROM fuel_records WHERE uid=? AND car_id=?) ORDER BY stamp DESC,kind,id DESC LIMIT 24""",(uid,cid,uid,cid,uid,cid)).fetchall()
     fuel=extras.fuel_summary(conn,uid,cid)
     counts=conn.execute("""SELECT
          (SELECT COUNT(*) FROM service_records WHERE user_id=? AND car_id=?),
          (SELECT COUNT(*) FROM diagnostics WHERE user_id=? AND car_id=?)""",(uid,cid,uid,cid)).fetchone()
     total={currency:[{"month":month,"service":v.get((month,"service"),0),"fuel":v.get((month,"fuel"),0)} for month in months] for currency,v in costs.items()}
-    return {"cars":cars,"selected":cid,"stats":{"costs":total,"fuelCount":fuel["count"],"consumption":fuel["consumption"],
+    return {"cars":cars,"selected":cid,"carLimit":maximum,"today":datetime.now(timezone.utc).date().isoformat(),"stats":{"costs":total,"fuelCount":fuel["count"],"consumption":fuel["consumption"],
         "mileage":mileage_points(conn,uid,cid),"fuelCycles":advanced.fuel_cycles(conn,uid,cid),
         "serviceCount":counts[0],"diagCount":counts[1]},
-        "history":[{"kind":k,"date":short(stamp,10),"title":short(title,200),"detail":short(re.sub(r"</?(?:b|i|code)>","",str(detail or "")),700),
+        "history":[{"kind":k,"date":short(stamp,10),"title":short(title,200),"detail":short(re.sub(r"</?(?:b|i|code)>","",str(detail or "")),2200),
                     "amount":amount,"currency":currency,"mileage":mileage(km)} for k,stamp,title,detail,amount,currency,km in history],
-        "plans":[{"title":short(title,100),"date":due,"mileage":km} for title,due,km in plans(conn,uid,cid)]}
+        "plans":[{"title":short(title,100),"date":due,"mileage":km,"source":source,"id":task_id} for title,due,km,source,task_id in plans(conn,uid,cid)]}
 
 
-def perform(conn,uid,data):
+def car_fields(data):
+    fields={key:" ".join(text_field(data.get(key,""),120,key=="name").split()) for key in ("name","make","model","engine")}
+    year=text_field(data.get("year",""),4)
+    if year and (not re.fullmatch(r"[0-9]{4}",year) or not 1950<=int(year)<=datetime.now(timezone.utc).year+1):
+        raise ValueError("Укажи корректный год выпуска.")
+    fields["year"]=year
+    return fields
+
+
+def receipt(conn,uid,data,action,cid,fields):
+    op=data.get("operation")
+    if not isinstance(op,str) or not re.fullmatch(r"[0-9a-f]{32}",op):
+        raise ValueError("Повтори действие через форму.")
+    fingerprint=hashlib.sha256(json.dumps({key:data.get(key,"") for key in fields},sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+    previous=conn.execute("SELECT action,car_id,payload_hash FROM miniapp_ops WHERE uid=? AND op_id=?",(uid,op)).fetchone()
+    if previous:
+        if previous[0]!=action or (cid is not None and previous[1]!=cid) or (previous[2] is not None and not hmac.compare_digest(previous[2],fingerprint)):
+            raise ValueError("Эта операция уже использована. Проверь историю и открой новую форму.")
+        return op,fingerprint,previous[1]
+    return op,fingerprint,None
+
+
+def mark_receipt(conn,uid,op,action,cid,fingerprint):
+    conn.execute("INSERT INTO miniapp_ops(uid,op_id,action,car_id,created,payload_hash) VALUES(?,?,?,?,?,?)",(uid,op,action,cid,int(time.time()),fingerprint))
+    conn.execute("DELETE FROM miniapp_ops WHERE created<?",(int(time.time())-86400*7,))
+
+
+def save_selected(conn,uid,cid):
+    conn.execute("""INSERT INTO user_settings(user_id,selected_car_id) VALUES(?,?) ON CONFLICT(user_id)
+        DO UPDATE SET selected_car_id=excluded.selected_car_id""",(uid,cid))
+
+
+def perform(conn,uid,data,car_limit=None):
     action=data.get("action")
     if action=="view":
         requested=data.get("car")
         if requested is not None and (type(requested) is not int or not 0<requested<2**53):
             raise ValueError("Автомобиль не найден.")
-        # A single read transaction keeps all counts, history and charts consistent
-        # even if a Telegram chat writes to the same database concurrently.
         conn.execute("BEGIN")
-        result=snapshot(conn,uid,requested)
+        result=snapshot(conn,uid,requested,car_limit)
         if requested is not None and result["selected"] is None:
             raise ValueError("Автомобиль не найден.")
         return result
-    cid=data.get("car")
-    if type(cid) is not int or not 0<cid<2**53 or action not in ("select","mileage","service","plan"):
-        raise ValueError("Неверное действие.")
     conn.execute("BEGIN IMMEDIATE")
+    if action=="add_car":
+        if car_limit is None:
+            raise ValueError("Добавление пока доступно в чате.")
+        op,fingerprint,previous=receipt(conn,uid,data,action,None,("name","make","model","engine","year","mileage"))
+        if previous is not None:
+            return snapshot(conn,uid,None,car_limit)
+        maximum=car_limit(uid)
+        if conn.execute("SELECT COUNT(*) FROM cars WHERE user_id=?",(uid,)).fetchone()[0]>=maximum:
+            raise ValueError("Лимит автомобилей достигнут. Твои записи сохранены; тарифы — в чате.")
+        fields=car_fields(data); km=int_field(data.get("mileage"))
+        # Legacy production databases may still require the brand column.
+        values={"user_id":uid,**fields,"mileage":str(km) if km is not None else "","created_at":datetime.now().isoformat(timespec="seconds")}
+        if "brand" in {r[1] for r in conn.execute("PRAGMA table_info(cars)")}:
+            values["brand"]=fields["make"]
+        cid=conn.execute(f"INSERT INTO cars ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",tuple(values.values())).lastrowid
+        save_selected(conn,uid,cid);mark_receipt(conn,uid,op,action,cid,fingerprint)
+        return snapshot(conn,uid,cid,car_limit)
+    cid=data.get("car")
+    if type(cid) is not int or not 0<cid<2**53 or action not in ("select","mileage","service","plan","edit_car","fuel","complete_plan"):
+        raise ValueError("Неверное действие.")
     car=conn.execute("SELECT id,mileage FROM cars WHERE user_id=? AND id=?",(uid,cid)).fetchone()
     if not car:
         raise ValueError("Автомобиль не найден.")
     if action=="select":
-        conn.execute("""INSERT INTO user_settings(user_id,selected_car_id) VALUES(?,?) ON CONFLICT(user_id)
-            DO UPDATE SET selected_car_id=excluded.selected_car_id""",(uid,cid))
+        save_selected(conn,uid,cid)
     elif action=="mileage":
         km=int_field(data.get("mileage"),True)
         old=mileage(car["mileage"])
@@ -213,23 +263,43 @@ def perform(conn,uid,data):
         conn.execute("""INSERT INTO miniapp_mileage(uid,car_id,day,km) VALUES(?,?,?,?)
             ON CONFLICT(uid,car_id,day) DO UPDATE SET km=MAX(km,excluded.km)""",(uid,cid,day,km))
     else:
-        op=data.get("operation")
-        if not isinstance(op,str) or not re.fullmatch(r"[0-9a-f]{32}",op):
-            raise ValueError("Повтори действие через форму.")
-        fields=("title","mileage","date","amount","currency","details") if action=="service" else ("title","mileage","date")
-        fingerprint=hashlib.sha256(json.dumps({key:data.get(key,"") for key in fields},sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
-        previous=conn.execute("SELECT action,car_id,payload_hash FROM miniapp_ops WHERE uid=? AND op_id=?",(uid,op)).fetchone()
-        if previous:
-            if tuple(previous)[:2]!=(action,cid) or (previous[2] is not None and not hmac.compare_digest(previous[2],fingerprint)):
-                raise ValueError("Эта операция уже использована. Проверь историю и открой новую форму.")
-            return snapshot(conn,uid,cid)
-        title=text_field(data.get("title",""),75 if action=="plan" else 120,True)
-        km=int_field(data.get("mileage"))
-        if action=="service":
-            date=date_field(data.get("date"))
+        fields={"service":("title","mileage","date","amount","currency","details"),"plan":("title","mileage","date"),
+            "edit_car":("name","make","model","engine","year"),"fuel":("mileage","liters","amount","currency","full"),
+            "complete_plan":("source","task_id")}[action]
+        op,fingerprint,previous=receipt(conn,uid,data,action,cid,fields)
+        if previous is not None:
+            return snapshot(conn,uid,cid,car_limit)
+        if action=="edit_car":
+            values=car_fields(data)
+            if "brand" in {r[1] for r in conn.execute("PRAGMA table_info(cars)")}:
+                values["brand"]=values["make"]
+            conn.execute(f"UPDATE cars SET {','.join(k+'=?' for k in values)} WHERE id=? AND user_id=?",(*values.values(),cid,uid))
+        elif action=="fuel":
+            km=int_field(data.get("mileage"),True)
+            try:
+                if any(not isinstance(data.get(key),str) for key in ("liters","amount","currency","full")):
+                    raise ValueError()
+                values=extras.parse_fuel(f"{km} {data['liters']} {data['amount']} {data['currency']} {data['full']}")
+            except ValueError:
+                raise ValueError("Проверь литры, сумму, валюту и тип заправки.") from None
+            if extras.add_fuel(conn,uid,cid,values)!="ok":
+                raise ValueError("Пробег меньше предыдущей заправки. Проверь число.")
+        elif action=="complete_plan":
+            task=data.get("task_id"); source=data.get("source")
+            if type(task) is not int or not 0<task<2**53 or source not in ("l","n"):
+                raise ValueError("Напоминание не найдено.")
+            if source=="l":
+                if task!=cid:raise ValueError("Напоминание не найдено.")
+                cur=conn.execute("UPDATE maintenance SET notified=2 WHERE car_id=? AND COALESCE(notified,0)<2",(cid,))
+            else:
+                cur=conn.execute("UPDATE maintenance_tasks SET completed=1 WHERE id=? AND car_id=? AND completed=0",(task,cid))
+            if not cur.rowcount:
+                raise ValueError("Напоминание уже завершено или не найдено. Обнови данные.")
+        elif action=="service":
+            title=text_field(data.get("title",""),120,True)
+            km=int_field(data.get("mileage"));date=date_field(data.get("date"))
             detail=text_field(data.get("details",""),500)
-            amount=data.get("amount","")
-            currency=data.get("currency","RUB")
+            amount=data.get("amount","");currency=data.get("currency","RUB")
             if currency not in ("RUB","EUR","USD"):
                 raise ValueError("Выбери валюту.")
             minor=None
@@ -245,6 +315,7 @@ def perform(conn,uid,data):
             if km is not None and (mileage(car["mileage"]) is None or km>mileage(car["mileage"])):
                 conn.execute("UPDATE cars SET mileage=? WHERE id=? AND user_id=?",(str(km),cid,uid))
         else:
+            title=text_field(data.get("title",""),75,True);km=int_field(data.get("mileage"))
             due=date_field(data["date"],True) if data.get("date") else None
             if (km is None and due is None) or km==0:
                 raise ValueError("Укажи дату или положительный пробег.")
@@ -255,12 +326,11 @@ def perform(conn,uid,data):
                 raise ValueError("Максимум 20 активных напоминаний на автомобиль.")
             conn.execute("INSERT INTO maintenance_tasks(car_id,title,due,km,created_at) VALUES(?,?,?,?,?)",
                          (cid,title,due,km,datetime.now().isoformat(timespec="seconds")))
-        conn.execute("INSERT INTO miniapp_ops(uid,op_id,action,car_id,created,payload_hash) VALUES(?,?,?,?,?,?)",(uid,op,action,cid,int(time.time()),fingerprint))
-        conn.execute("DELETE FROM miniapp_ops WHERE created<?",(int(time.time())-86400*7,))
-    return snapshot(conn,uid,cid)
+        mark_receipt(conn,uid,op,action,cid,fingerprint)
+    return snapshot(conn,uid,cid,car_limit)
 
 
-def make_app(token,db_factory):
+def make_app(token,db_factory,car_limit=None):
     gate=asyncio.Semaphore(2)
     global_count=[0,0]
     user_counts={}
@@ -287,7 +357,7 @@ def make_app(token,db_factory):
 
     app=web.Application(client_max_size=16*1024,middlewares=[safeguards])
     async def asset(request):
-        name={"/app":"index.html","/app/":"index.html","/app/style.css":"style.css","/app/app.js":"app.js"}.get(request.path)
+        name={"/app":"index.html","/app/":"index.html","/app/style.css":"style.css","/app/app.js":"app.js","/app/catalog.json":"catalog.json"}.get(request.path)
         if not name:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC/name)
@@ -317,7 +387,7 @@ def make_app(token,db_factory):
         global_count[1]+=1
         def work():
             with db_factory() as conn:
-                return perform(conn,uid,data)
+                return perform(conn,uid,data,car_limit)
         # A disconnected client must not release a slot while its SQLite thread
         # is still running. Keep the worker alive until commit/rollback completes.
         task=asyncio.create_task(asyncio.to_thread(work))
@@ -334,19 +404,19 @@ def make_app(token,db_factory):
             return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
         return web.json_response(result)
 
-    for path in ("/app","/app/","/app/style.css","/app/app.js"):
+    for path in ("/app","/app/","/app/style.css","/app/app.js","/app/catalog.json"):
         app.router.add_get(path,asset)
     app.router.add_post("/app/api",api)
     return app
 
 
-async def start(token,db_factory):
+async def start(token,db_factory,car_limit=None):
     if not app_url():
         return None
     value=os.getenv("PORT","")
     if not re.fullmatch(r"[0-9]{1,5}",value) or not 1024<=int(value)<=65535:
         return None
-    runner=web.AppRunner(make_app(token,db_factory),access_log=None,shutdown_timeout=5)
+    runner=web.AppRunner(make_app(token,db_factory,car_limit),access_log=None,shutdown_timeout=5)
     await runner.setup()
     try:
         await web.TCPSite(runner,"0.0.0.0",int(value)).start()
