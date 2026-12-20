@@ -26,6 +26,7 @@ PROCESS_STARTED = time.monotonic()
 LAST_BACKGROUND_OK = None
 import miniapp
 import garage_tools
+import edge_relay
 MINIAPP_READY = False
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from media_tools import preview, sound
@@ -4174,10 +4175,21 @@ async def main():
         raise RuntimeError("Уже подключён webhook. Запуск второго обработчика отменён.")
 
     web_runner=None
+    relay_task=None
+    def relay_status(ready):
+        global MINIAPP_READY
+        MINIAPP_READY=ready
     try:
         web_engine=garage_tools.DiagnosticEngine(db,allowance,bonus_balance,critical_warnings,build_diagnosis_analysis,MEDIA_SLOTS)
-        web_runner=await miniapp.start(token,db,lambda uid:allowance(uid,"cars"),web_engine)
-        MINIAPP_READY=web_runner is not None
+        edge=edge_relay.settings()
+        if edge:
+            origin,key=edge
+            os.environ["AUTODOCTOR_MINIAPP_URL"]=origin
+            web_runner,local_port=await edge_relay.local_server(token,db,lambda uid:allowance(uid,"cars"),web_engine)
+            relay_task=asyncio.create_task(edge_relay.serve(token,local_port,origin,key,relay_status))
+        else:
+            web_runner=await miniapp.start(token,db,lambda uid:allowance(uid,"cars"),web_engine)
+            MINIAPP_READY=web_runner is not None
     except Exception as exc:
         logger.warning("Цифровой гараж не запущен (%s)",type(exc).__name__)
         MINIAPP_READY=False
@@ -4190,6 +4202,9 @@ async def main():
         task.cancel()
         news_task.cancel()
         await asyncio.gather(task,news_task,return_exceptions=True)
+        if relay_task:
+            relay_task.cancel()
+            await asyncio.gather(relay_task,return_exceptions=True)
         if web_runner:
             await web_runner.cleanup()
         MINIAPP_READY=False

@@ -1,0 +1,1 @@
+{"name":"autodoctor-garage","private":true,"type":"module","scripts":{"deploy":"wrangler deploy","test":"node --test worker.test.mjs"},"devDependencies":{"wrangler":"^4.0.0"}}

@@ -473,7 +473,12 @@ def make_app(token,db_factory,car_limit=None,diagnostics=None):
                 kind=data["kind"];cid=data["car"]
                 if kind in ("car_photo","remove_car_photo"):
                     if kind=="car_photo":
-                        try:jpeg=await asyncio.to_thread(garage_tools.photo_preview,path)
+                        try:
+                            if diagnostics is not None:
+                                if diagnostics.media_slots.locked():raise ValueError("Обработка файлов занята. Повтори позже.")
+                                async with diagnostics.media_slots:jpeg=await asyncio.to_thread(garage_tools.photo_preview,path)
+                            else:jpeg=await asyncio.to_thread(garage_tools.photo_preview,path)
+                        except ValueError:raise
                         except Exception:raise ValueError("Не удалось прочитать фото. Выбери JPEG, PNG или WebP до 5 МБ.") from None
                     else:jpeg=None
                     def save():
