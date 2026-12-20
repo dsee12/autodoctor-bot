@@ -96,3 +96,46 @@ test('closing a dirty form confirms and preserves the draft if declined',()=>{
   h.win.confirm=()=>{confirms++;return false};h.run('closeForm()');assert.equal(h.get('edit-dialog').open,true);assert.equal(h.run('formDirty'),true);
   h.win.confirm=()=>{confirms++;return true};h.run('closeForm()');assert.equal(h.get('edit-dialog').open,false);assert.equal(h.run('formDirty'),false);assert.equal(confirms,2);
 });
+
+test('modern Telegram receives the selected deep link before explicit close',()=>{
+  const h=harness(),events=[];h.bridge.isVersionAtLeast=v=>v==='7.0';
+  h.bridge.openTelegramLink=url=>events.push(['link',url]);h.bridge.close=()=>events.push(['close']);
+  h.run('navigateTab("history")');assert.equal(h.run('chat("history")'),true);
+  assert.deepEqual(events,[['link','https://t.me/autodoctor1_bot?start=garage_history'],['close']]);
+  assert.equal(h.storage.get('autodoctor.section.v1'),'history');
+});
+
+test('legacy Telegram uses its existing automatic closure without a second close',()=>{
+  const h=harness();let closed=0;h.bridge.isVersionAtLeast=()=>false;h.bridge.close=()=>closed++;
+  assert.equal(h.run('chat("pdf")'),true);assert.equal(h.bridge.lastLink,'https://t.me/autodoctor1_bot?start=garage_pdf');assert.equal(closed,0);
+});
+
+test('link failure never closes the application and preserves manual recovery',()=>{
+  const h=harness();let closed=0;h.bridge.openTelegramLink=()=>{throw Error('link error')};h.bridge.close=()=>closed++;
+  assert.equal(h.run('chat("road")'),false);assert.equal(closed,0);
+  assert.equal(h.get('chat-fallback').hidden,false);assert.equal(h.get('chat-fallback-link').href,'https://t.me/autodoctor1_bot?start=garage_road');
+});
+
+test('closure failure preserves the selected link and never resends it automatically',()=>{
+  const h=harness();let opened=0;h.bridge.openTelegramLink=()=>opened++;h.bridge.close=()=>{throw Error('close error')};
+  assert.equal(h.run('chat("sound")'),true);assert.equal(opened,1);
+  assert.equal(h.get('chat-fallback').hidden,false);assert.equal(h.get('chat-fallback-link').href,'https://t.me/autodoctor1_bot?start=garage_sound');
+});
+
+test('open forms and tools block accidental direct chat exits',()=>{
+  const h=harness();let opened=0,closed=0;h.bridge.openTelegramLink=()=>opened++;h.bridge.close=()=>closed++;
+  h.get('edit-dialog').open=true;assert.equal(h.run('chat("history")'),false);h.run('returnToChat()');
+  h.get('edit-dialog').open=false;h.get('tool-dialog').open=true;assert.equal(h.run('chat("pdf")'),false);h.run('returnToChat()');
+  assert.equal(opened,0);assert.equal(closed,0);
+});
+
+test('all supported chat destinations use the correct fixed start parameter and closure sequence',()=>{
+  const h=harness();let events=[];h.bridge.isVersionAtLeast=()=>true;
+  h.bridge.openTelegramLink=url=>events.push(url);h.bridge.close=()=>events.push('close');
+  for(const action of ['diagnose','sound','photo','obd','add','road','limits','pdf','history']){
+    events=[];assert.equal(h.run('chat('+JSON.stringify(action)+')'),true);
+    assert.deepEqual(events,['https://t.me/autodoctor1_bot?start=garage_'+action,'close']);
+  }
+  events=[];for(const invalid of ['','start','garage_history','https://example.com'])assert.equal(h.run('chat('+JSON.stringify(invalid)+')'),false);
+  assert.deepEqual(events,[]);
+});
