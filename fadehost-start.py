@@ -153,6 +153,12 @@ if not re.fullmatch(r"[1-9][0-9]{0,15}", os.environ.get("ADMIN_TELEGRAM_ID", "")
     raise SystemExit("Set the current administrator ID.")
 if os.environ.get("PLUS_STARS") != "99":
     raise SystemExit("Expected existing PRO price 99.")
+from deploy_backup import backup_before_release
+try:
+    backup_before_release(DATA)
+except Exception:
+    raise SystemExit("PREDEPLOY_BACKUP_FAILED: startup aborted to preserve existing data.") from None
+print("PREDEPLOY_BACKUP_OK: both databases verified.", flush=True)
 os.chdir(DATA)
 os.environ.update(DB_PATH="autodoctor.db", MEDIA_DIR="autodoctor_media")
 print("Data and settings checks passed; starting bot.", flush=True)
