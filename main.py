@@ -2359,6 +2359,18 @@ async def export_history(message: Message, state: FSMContext):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     uid = private_uid(message)
+    # Mini App links start the existing chat workflows. No client-supplied UID,
+    # arbitrary commands or media uploads; diagnosis uses existing quota checks.
+    args=(message.text or "").split(maxsplit=1)
+    entry=args[1] if len(args)==2 else ""
+    if uid:
+        if entry=="garage_diagnose":return await diagnosis_start(message,state)
+        if entry=="garage_sound":return await quick_media(message,state,BTN_SOUND)
+        if entry=="garage_photo":return await quick_media(message,state,BTN_PHOTO)
+        if entry=="garage_obd":return await obd_start(message,state)
+        if entry=="garage_add":return await add_car(message,state)
+        if entry=="garage_road":return await road_help(message)
+        if entry=="garage_limits":return await my_limits(message,state)
     if uid and uid == admin_id():
         await message.answer("Управление ботом — /admin")
     elif can_support(uid):
@@ -2576,10 +2588,13 @@ async def add_car_step(message: Message, state: FSMContext):
         await message.answer(prompt, reply_markup=flow_keyboard(optional=not next_required))
         return
 
-    if len(cars_for(message.from_user.id)) >= allowance(message.from_user.id, "cars"):
-        await state.clear()
-        return await message.answer("Лимит машин достигнут. Тарифы — /terms.", reply_markup=main_keyboard())
     with db() as conn:
+        # Serialize with Mini App additions so concurrent requests cannot exceed the limit.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) FROM cars WHERE user_id=?",(message.from_user.id,)).fetchone()[0]>=allowance(message.from_user.id,"cars"):
+            conn.rollback()
+            await state.clear()
+            return await message.answer("Лимит машин достигнут. Тарифы — /terms.", reply_markup=main_keyboard())
         # Поддерживаем и старую базу с обязательным столбцом brand,
         # и новую схему, где используется только make.
         car_columns = {
@@ -2902,14 +2917,15 @@ async def diagnosis_vehicle_text(message,state):
 
 
 @router.message(F.text.in_({BTN_SOUND, BTN_PHOTO}))
-async def quick_media(message: Message, state: FSMContext):
+async def quick_media(message: Message, state: FSMContext, mode=None):
     await state.clear()
     car = selected_car(message.from_user.id)
     if not car:
         return await diagnosis_vehicle_prompt(message,state)
-    photo = message.text == BTN_PHOTO
+    mode=mode or message.text
+    photo = mode == BTN_PHOTO
     await state.set_state(Diagnosis.media)
-    await state.update_data(car_id=car["id"], mode=message.text, photo_ok=photo)
+    await state.update_data(car_id=car["id"], mode=mode, photo_ok=photo)
     prompt = ("Отправь чёткое фото детали или панели без номеров, документов и лиц. Если это панель, добавь подпись «Фото приборной панели». "
               "Отправляя снимок, ты соглашаешься передать его уменьшенную копию внешнему сервису для анализа."
               if photo else "Пришли уже имеющиеся 5–20 секунд звука на стоянке без музыки и речи. Не запускай двигатель и не вызывай неисправность ради записи. "
@@ -4134,7 +4150,7 @@ async def main():
 
     web_runner=None
     try:
-        web_runner=await miniapp.start(token,db)
+        web_runner=await miniapp.start(token,db,lambda uid:allowance(uid,"cars"))
         MINIAPP_READY=web_runner is not None
     except Exception as exc:
         logger.warning("Цифровой гараж не запущен (%s)",type(exc).__name__)
