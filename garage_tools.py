@@ -65,9 +65,13 @@ def photo_preview(path):
     from PIL import Image
     raw=base64.b64decode(media_tools.preview(path).split(',',1)[1])
     with Image.open(io.BytesIO(raw)) as im:
-        im.thumbnail((768,768)); out=io.BytesIO();im.save(out,'JPEG',quality=78,optimize=True)
-        if out.tell()>250000:raise ValueError('Фото слишком большое. Выбери снимок меньшего размера.')
-        return out.getvalue()
+        im.thumbnail((768,768))
+        for dimensions in (768,640,512):
+            im.thumbnail((dimensions,dimensions))
+            for quality in (78,68,56):
+                out=io.BytesIO();im.save(out,'JPEG',quality=quality,optimize=True)
+                if out.tell()<=250000:return out.getvalue()
+        raise ValueError('Фото слишком большое. Выбери снимок меньшего размера.')
 
 
 def save_photo(conn,uid,cid,jpeg):
