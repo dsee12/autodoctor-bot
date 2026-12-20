@@ -4,3 +4,4 @@ requests>=2.32,<3
 numpy>=2.2,<3
 Pillow>=11.3,<14
 imageio-ffmpeg>=0.6,<1
+reportlab>=4.2,<5

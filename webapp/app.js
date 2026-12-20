@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const tg=window.Telegram?.WebApp;
-let initData=tg?.initData||"", model=null, tab="garage", busy=false, expired=false, formMode="", operation="", formCar=null, pendingPayload=null;
+let initData=tg?.initData||"", model=null, tab="garage", busy=false, expired=false, formMode="", operation="", formCar=null, pendingPayload=null, taskTarget=null;
 const number=new Intl.NumberFormat("ru-RU",{maximumFractionDigits:1});
 const formatKm=n=>n===null||n===undefined?"Не указан":number.format(n)+" км";
 const money=(n,c)=>new Intl.NumberFormat("ru-RU",{style:"currency",currency:c,maximumFractionDigits:2}).format(n/100);
@@ -13,10 +13,22 @@ function status(text="",error=false){$("status").textContent=text;$("status").cl
 function selected(){return model?.cars.find(c=>c.id===model.selected)||null;}
 function carName(c){return [c.make,c.model].filter(Boolean).join(" ")||c.name||"Автомобиль";}
 function empty(parent,text){replace(parent,el("p","muted",text));}
+function haptic(type){try{tg?.HapticFeedback?.notificationOccurred(type);}catch{}}
+function chat(action){
+  if(busy||expired)return;
+  if(!["diagnose","sound","photo","obd","add","road","limits","pdf"].includes(action))return;
+  const url="https://t.me/autodoctor1_bot?start=garage_"+action;
+  try{if(tg?.openTelegramLink){tg.openTelegramLink(url);return;}}catch{}
+  // The user can retry in Telegram when a legacy client cannot open deep links.
+  status("Вернись в чат АвтоДоктора и выбери нужный раздел в меню.",true);
+}
+function localToday(){return model?.today||new Date().toISOString().slice(0,10);}
+function resetExpired(){model=null;show("workspace",false);show("no-cars",false);show("no-session",true);}
+
 function setBusy(value){
   busy=value;
   $("workspace").setAttribute("aria-busy",String(value));
-  for(const node of document.querySelectorAll("#refresh,#car-select,#change-km,[data-form],#submit")) node.disabled=value||expired;
+  for(const node of document.querySelectorAll("#refresh,#car-select,#change-km,[data-form],[data-chat],#submit")) node.disabled=value||expired;
   $("close-dialog").disabled=value;
   for(const field of $("form-fields").querySelectorAll("input,select,textarea")) field.disabled=value||expired||Boolean(pendingPayload);
 }
@@ -38,18 +50,20 @@ async function request(action, params={}){
   finally{clearTimeout(timer);}
 }
 async function load(params={},action="view"){
-  if(busy||expired||!initData||$("edit-dialog").open)return;
+  if(busy||expired||!initData||$("edit-dialog").open||$("tool-dialog").open)return;
   setBusy(true);
   status("Обновляю данные…");
   try{model=await request(action,params);render();status("");}
-  catch(e){if(model)render();status(e.message||"Не удалось загрузить гараж.",true);}
-  finally{setBusy(false);}
+  catch(e){if(expired)resetExpired();else if(model)render();status(e.message||"Не удалось загрузить гараж.",true);}
+  finally{show("loading",false);setBusy(false);}
 }
 function selectTab(name){
   tab=name;
+  $("workspace").classList.toggle("compact",name!=="garage");
   document.querySelectorAll("[data-tab]").forEach(b=>{const active=b.dataset.tab===name;b.classList.toggle("active",active);b.setAttribute("aria-selected",active?"true":"false");b.tabIndex=active?0:-1;});
   document.querySelectorAll(".tab-panel").forEach(s=>s.hidden=s.id!=="tab-"+name);
 }
+function navigateTab(name){selectTab(name);try{tg?.HapticFeedback?.impactOccurred("light");}catch{}try{window.scrollTo(0,0);}catch{}}
 function row(label,value,parts,max){
   const r=el("div","chart-row");r.append(el("time","",label),el("div","value",value));
   const track=el("div","track");
@@ -59,9 +73,21 @@ function row(label,value,parts,max){
   r.append(track);return r;
 }
 function renderChart(node,rows,emptyText){if(!rows.length)empty(node,emptyText);else replace(node,...rows);}
-function planRow(p){
+function planState(p){
+  const date=p.date, km=p.mileage, current=selected()?.mileage, today=localToday();
+  const days=date&&Number.isFinite(Date.parse(date))?Math.round((Date.parse(date)-Date.parse(today))/86400000):null;
+  const distance=km!=null&&current!=null?km-current:null;
+  if((days!==null&&days<=0)||(distance!==null&&distance<=0))return {rank:0,text:"Срок наступил",cls:"due"};
+  if((days!==null&&days<=7)||(distance!==null&&distance<=1000))return {rank:1,text:"Скоро",cls:"soon"};
+  return {rank:2,text:"Запланировано",cls:""};
+}
+function planRow(p,allowDone=false){
   const r=el("div","list-row"),badge=el("div","list-badge","ТО"),content=el("div","list-content");
-  content.append(el("strong","",p.title),el("small","",[displayDate(p.date),p.mileage===null?null:formatKm(p.mileage)].filter(Boolean).join(" или ")||"Без даты"));
+  content.append(el("strong","",p.title),el("small","",[displayDate(p.date),p.mileage==null?null:formatKm(p.mileage)].filter(Boolean).join(" или ")||"Без даты"));
+  const state=planState(p);content.append(el("span","plan-state "+state.cls,state.text));
+  if(allowDone&&p.id&&["l","n"].includes(p.source)){
+    const b=el("button","secondary plan-done","Отметить выполненным");b.type="button";b.dataset.form="complete_plan";b.dataset.task=String(p.id);b.dataset.source=p.source;content.append(b);
+  }
   r.append(badge,content);return r;
 }
 function renderCosts(){
@@ -72,18 +98,19 @@ function renderCosts(){
   const c=curr.value,rows=stats.costs[c]||[];
   const totals=rows.map(r=>r.fuel+r.service),max=Math.max(0,...totals);
   $("cost-total").textContent=rows.length?"Всего: "+money(totals.reduce((a,b)=>a+b,0),c):"Расходы ещё не записаны";
-  renderChart($("cost-chart"),rows.map((r,i)=>row(r.month.slice(2),money(totals[i],c),[[r.fuel,"fuel-bar"],[r.service,"service-bar"]],max)),"Добавь стоимость обслуживания или заправку в боте.");
+  renderChart($("cost-chart"),rows.map((r,i)=>row(r.month.slice(2),money(totals[i],c),[[r.fuel,"fuel-bar"],[r.service,"service-bar"]],max)),"Добавь стоимость обслуживания или заправку.");
   const cycles=stats.fuelCycles||[],highest=Math.max(0,...cycles.map(x=>x[1]));
   renderChart($("fuel-chart"),cycles.map(x=>row(number.format(x[0]),number.format(x[1])+" л/100 км",[[x[1],"fuel-bar"]],highest)),"Нужны минимум две полные заправки с разным пробегом.");
 }
 function renderHistory(){
   const filter=$("history-filter").value;
-  const rows=(model?.history||[]).filter(r=>filter==="all"||filter===r.kind);
-  if(!rows.length)return empty($("history-list"),"Записей пока нет.");
+  const query=$("history-search").value.trim().toLocaleLowerCase("ru-RU");
+  const rows=(model?.history||[]).filter(r=>(filter==="all"||filter===r.kind)&&(!query||[r.title,r.detail,r.date,displayDate(r.date)].some(x=>String(x||"").toLocaleLowerCase("ru-RU").includes(query))));
+  if(!rows.length)return empty($("history-list"),query||filter!=="all"?"Ничего не найдено. Измени фильтр или запрос.":"Записей пока нет.");
   replace($("history-list"),...rows.map(r=>{
     const item=el("div","list-row"),content=el("div","list-content");
-    item.append(el("div","list-badge",r.kind==="diag"?"ДИАГ":"ТО"));
-    content.append(el("strong","",r.title|| (r.kind==="diag"?"Диагностика":"Обслуживание")));
+    item.append(el("div","list-badge",r.kind==="diag"?"Д":r.kind==="fuel"?"АЗС":"ТО"));
+    content.append(el("strong","",r.title|| (r.kind==="diag"?"Диагностика":r.kind==="fuel"?"Заправка":"Обслуживание")));
     const meta=[displayDate(r.date),r.mileage===null?null:formatKm(r.mileage),r.amount===null||!r.currency?null:money(r.amount,r.currency)].filter(Boolean).join(" · ");
     content.append(el("small","",meta));
     if(r.detail){const details=el("details");details.append(el("summary","","Подробности"),el("p","",r.detail));content.append(details);}
@@ -96,18 +123,18 @@ function render(){
   const stats=model.stats;
   replace($("car-select"),...model.cars.map(c=>{const o=el("option","",carName(c)+(c.name&&c.name!==carName(c)?" · "+c.name:""));o.value=String(c.id);return o;}));
   $("car-select").value=String(car.id);
-  $("car-count").textContent=model.cars.length+" авто";
+  $("car-count").textContent=model.carLimit==null?model.cars.length+" авто":`${model.cars.length} из ${model.carLimit} авто в гараже`;
   $("car-metadata").textContent=[car.year,car.engine].filter(Boolean).join(" · ")||car.name;
   $("odometer").textContent=formatKm(car.mileage);
   $("diag-count").textContent=number.format(stats.diagCount);
   $("service-count").textContent=number.format(stats.serviceCount);
   $("fuel-count").textContent=number.format(stats.fuelCount);
   $("fuel-rate").textContent=stats.consumption==null?"—":number.format(stats.consumption);
-  if(model.plans.length){replace($("next-plan"),planRow(model.plans[0]));replace($("plan-list"),...model.plans.map(planRow));}
+  if(model.plans.length){const plans=[...model.plans].sort((a,b)=>planState(a).rank-planState(b).rank);replace($("next-plan"),planRow(plans[0]));replace($("plan-list"),...plans.map(p=>planRow(p,true)));}
   else {empty($("next-plan"),"Нет активных напоминаний.");empty($("plan-list"),"Запланируй следующее обслуживание.");}
   const km=stats.mileage||[],max=Math.max(0,...km.map(x=>x[1]));
   renderChart($("mileage-chart"),km.map(x=>row(x[0].slice(5).split("-").reverse().join("."),formatKm(x[1]),[[x[1],"km-bar"]],max)),"Появится после обновления пробега, записи ТО или заправки.");
-  renderCosts();renderHistory();selectTab(tab);
+  renderCosts();renderHistory();selectTab(tab);window.garageToolsOnRender?.();
 }
 function field(name,title,type,opts={}){
   const label=el("label","",title),input=type==="textarea"?el("textarea"):type==="select"?el("select"):el("input");
@@ -116,28 +143,58 @@ function field(name,title,type,opts={}){
   if(opts.choices)for(const text of opts.choices){const option=el("option","",text);option.value=text;input.append(option);}
   label.append(input);return label;
 }
-function openForm(mode){
-  if(!selected()||busy||expired)return;
+let catalogPromise=null;
+function vehicleSuggestions(){
+  const brand=$("form-fields").querySelector("input[name=make]"),modelInput=$("form-fields").querySelector("input[name=model]");
+  if(!brand||!modelInput)return;
+  if(!catalogPromise)catalogPromise=fetch("/app/catalog.json",{cache:"no-store",credentials:"same-origin"}).then(r=>r.ok?r.json():null).catch(()=>null);
+  catalogPromise.then(catalog=>{
+    if(!catalog||!brand.isConnected||!modelInput.isConnected)return;
+    const brands=el("datalist"),models=el("datalist");brands.id="brand-options";models.id="model-options";
+    const option=value=>{const o=el("option");o.value=value;return o;};
+    const names=Object.keys(catalog);replace(brands,...names.map(option));
+    const update=()=>{const key=brand.value.trim().toLocaleLowerCase("ru-RU");const make=["лада","lada","vaz"].includes(key)?"ВАЗ":names.find(b=>b.toLocaleLowerCase("ru-RU")===key);replace(models,...(catalog[make]||[]).map(option));};
+    brand.setAttribute("list",brands.id);modelInput.setAttribute("list",models.id);brand.addEventListener("input",update);
+    $("form-fields").append(brands,models);update();
+  });
+}
+function openForm(mode,button){
+  if(!model||busy||expired||(!selected()&&mode!=="add_car"))return;
+  if(mode==="add_car"&&model.carLimit==null){chat("add");return;}
+  if(mode==="add_car"&&model.cars.length>=model.carLimit){status("Лимит автомобилей достигнут. Остаток и тарифы доступны в чате.",true);return;}
   pendingPayload=null;
-  formMode=mode;formCar=selected().id;
+  formMode=mode;formCar=selected()?.id??null;taskTarget=null;
   operation=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
-  const car=selected(),today=new Date().toISOString().slice(0,10);
-  $("form-car").textContent=carName(car);
-  $("form-title").textContent={mileage:"Обновить пробег",service:"Добавить обслуживание",plan:"Запланировать ТО"}[mode];
-  const mileage=field("mileage","Пробег, км","number",{min:mode==="plan"?1:0,max:3000000,step:1,required:mode==="mileage",value:mode==="mileage"&&car.mileage!=null?String(car.mileage):""});
+  const car=selected(),today=localToday(), adding=mode==="add_car";
+  $("form-car").textContent=adding?"Укажи свою машину. Можно ввести любую марку и модель.":carName(car);
+  $("form-title").textContent={mileage:"Обновить пробег",service:"Добавить обслуживание",plan:"Запланировать ТО",add_car:"Добавить авто",edit_car:"Редактировать авто",fuel:"Новая заправка",complete_plan:"Завершить напоминание"}[mode];
+  const mileage=field("mileage","Пробег, км","number",{min:mode==="plan"?1:0,max:3000000,step:1,required:["mileage","fuel"].includes(mode),value:["mileage","fuel"].includes(mode)&&car?.mileage!=null?String(car.mileage):""});
   let fields;
-  if(mode==="mileage") fields=[mileage];
+  if(mode==="add_car"||mode==="edit_car"){
+    const data=adding?{}:car;
+    fields=[field("name","Название в гараже","text",{required:true,maxLength:120,value:data.name||"",placeholder:"Моя машина"}),field("make","Марка","text",{maxLength:120,value:data.make||"",placeholder:"Например, ВАЗ"}),field("model","Модель","text",{maxLength:120,value:data.model||"",placeholder:"Например, 2114"}),field("year","Год выпуска","text",{inputMode:"numeric",maxLength:4,value:data.year||"",placeholder:"2012"}),field("engine","Двигатель (если известен)","text",{maxLength:120,value:data.engine||"",placeholder:"1.6 бензин"})];
+    if(adding)fields.push(mileage);
+  }else if(mode==="fuel"){
+    fields=[mileage,field("liters","Литры","text",{required:true,inputMode:"decimal",maxLength:10,placeholder:"42,5"}),field("amount","Общая стоимость","text",{required:true,inputMode:"decimal",maxLength:12,placeholder:"2450"}),field("currency","Валюта","select",{choices:["RUB","EUR","USD"]}),field("full","Тип заправки","select",{choices:["полный","частично"]})];
+  }else if(mode==="complete_plan"){
+    const p=model.plans.find(p=>String(p.id)===button?.dataset.task&&p.source===button?.dataset.source);
+    if(!p)return;
+    fields=[el("p","",`Отметить «${p.title}» выполненным? Напоминание перестанет приходить. Чтобы учесть расходы, отдельно добавь запись об обслуживании.`)];
+    taskTarget={source:p.source,task_id:p.id};
+  }else if(mode==="mileage") fields=[mileage];
   else if(mode==="service") fields=[field("title","Что сделано","text",{maxLength:120,required:true,placeholder:"Например, замена масла"}),field("date","Дата","date",{required:true,value:today,max:today,min:"1950-01-01"}),mileage,field("amount","Стоимость (необязательно)","text",{inputMode:"decimal",maxLength:12,placeholder:"4500"}),field("currency","Валюта","select",{choices:["RUB","EUR","USD"]}),field("details","Подробности","textarea",{maxLength:500,placeholder:"Укажи детали ремонта"})];
   else fields=[field("title","Что запланировать","text",{maxLength:75,required:true,placeholder:"Например, замена фильтра"}),field("date","Дата (или пробег)","date",{min:today}),mileage];
   replace($("form-fields"),...fields);show("form-error",false);
-  $("submit").textContent="Сохранить";
+  if(["add_car","edit_car"].includes(mode))vehicleSuggestions();
+  $("submit").textContent=mode==="complete_plan"?"Отметить выполненным":"Сохранить";
   $("edit-dialog").showModal();
+  try{tg?.enableClosingConfirmation?.();}catch{}
 }
 $("edit-form").addEventListener("submit",async e=>{
   e.preventDefault();if(busy||expired)return;
-  const data=pendingPayload||Object.fromEntries(new FormData(e.target));data.car=formCar;data.operation=operation;
+  const data=pendingPayload||Object.fromEntries(new FormData(e.target));data.car=formCar;data.operation=operation;if(taskTarget)Object.assign(data,taskTarget);
   setBusy(true);show("form-error",false);$("submit").textContent="Сохраняю…";
-  try{model=await request(formMode,data);pendingPayload=null;$("edit-dialog").close();render();status("Сохранено в гараже.");}
+  try{model=await request(formMode,data);pendingPayload=null;$("edit-dialog").close();try{tg?.disableClosingConfirmation?.();}catch{}render();status("Сохранено в гараже.");haptic("success");}
   catch(err){
     // Network/5xx errors may mean the server committed but the reply was lost.
     // A retry must reuse the exact same operation ID and payload.
@@ -146,19 +203,19 @@ $("edit-form").addEventListener("submit",async e=>{
     $("form-error").textContent=err.message+(pendingPayload&&!expired?" Результат сохранения неизвестен. Повтори с теми же данными или закрой форму и проверь историю.":"");
     show("form-error",true);
   }
-  finally{$("submit").textContent=pendingPayload?"Повторить сохранение":"Сохранить";setBusy(false);}
+  finally{$("submit").textContent=pendingPayload?"Повторить сохранение":formMode==="complete_plan"?"Отметить выполненным":"Сохранить";setBusy(false);}
 });
 function closeForm(){
   if(busy)return;
   const uncertain=Boolean(pendingPayload);pendingPayload=null;
-  $("edit-dialog").close();setBusy(false);
-  if(expired)status("Сессия истекла. Закрой гараж и открой его заново через Telegram.",true);
+  $("edit-dialog").close();try{tg?.disableClosingConfirmation?.();}catch{}setBusy(false);
+  if(expired){resetExpired();status("Сессия истекла. Закрой гараж и открой его заново через Telegram.",true);}
   else if(uncertain)load();
 }
 $("close-dialog").addEventListener("click",closeForm);
 $("edit-dialog").addEventListener("cancel",e=>{e.preventDefault();closeForm();});
 $("refresh").addEventListener("click",()=>load());$("car-select").addEventListener("change",e=>load({car:Number(e.target.value)},"select"));
-$("currency").addEventListener("change",renderCosts);$("history-filter").addEventListener("change",renderHistory);
+$("currency").addEventListener("change",renderCosts);$("history-filter").addEventListener("change",renderHistory);$("history-search").addEventListener("input",renderHistory);
 $("change-km").addEventListener("click",()=>openForm("mileage"));
 document.querySelector(".tabs").addEventListener("keydown",e=>{
   const tabs=Array.from(document.querySelectorAll("[data-tab]")),i=tabs.indexOf(e.target);
@@ -167,12 +224,13 @@ document.querySelector(".tabs").addEventListener("keydown",e=>{
   selectTab(tabs[n].dataset.tab);tabs[n].focus();
 });
 document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;
-  if(b.dataset.tab)selectTab(b.dataset.tab);
-  if(b.dataset.open)selectTab(b.dataset.open);
-  if(b.dataset.form)openForm(b.dataset.form);
+  if(b.dataset.tab)navigateTab(b.dataset.tab);
+  if(b.dataset.open)navigateTab(b.dataset.open);
+  if(b.dataset.form)openForm(b.dataset.form,b);
+  if(b.dataset.chat)chat(b.dataset.chat);
   if(b.hasAttribute("data-close")&&tg?.close)tg.close();
 });
 if(initData){
-  try{tg.ready();tg.expand();tg.setHeaderColor("#0e151d");tg.setBackgroundColor("#0e151d");}catch{}
+  try{tg.ready();tg.expand();tg.setHeaderColor("#101114");tg.setBackgroundColor("#101114");}catch{}
   load();
-}else{status("");show("no-session",true);$("refresh").disabled=true;}
+}else{status("");show("loading",false);show("no-session",true);$("refresh").disabled=true;}

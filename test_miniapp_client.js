@@ -5,7 +5,7 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'webapp','app.js'),'utf8');
-const names=['garage','costs','history','maintenance'];
+const names=['garage','diagnosis','costs','history','maintenance'];
 
 function harness(){
   const node=()=>({hidden:false,disabled:false,open:false,textContent:'',value:'',children:[],dataset:{},attrs:{},events:{},tabIndex:0,classList:{toggle(){}},
@@ -16,7 +16,7 @@ function harness(){
   const panels=names.map(name=>{const t=get('tab-'+name);t.id='tab-'+name;return t});
   const nav=node(), fields=[node(),node()];get('form-fields').children=fields;
   const doc={getElementById:get,createElement:node,addEventListener(){},querySelector(s){assert.equal(s,'.tabs');return nav},
-    querySelectorAll(s){if(s==='[data-tab]')return tabs;if(s==='.tab-panel')return panels;if(s==='#refresh,#car-select,#change-km,[data-form],#submit')return ['refresh','car-select','change-km','form-service','submit'].map(get);throw Error('unknown selector '+s)}};
+    querySelectorAll(s){if(s==='[data-tab]')return tabs;if(s==='.tab-panel')return panels;if(s==='#refresh,#car-select,#change-km,[data-form],[data-chat],#submit')return ['refresh','car-select','change-km','form-service','submit'].map(get);throw Error('unknown selector '+s)}};
   const context=vm.createContext({document:doc,window:{},AbortController,setTimeout,clearTimeout,console,Intl,crypto:require('node:crypto').webcrypto,
     FormData:class{constructor(target){this.entries=Object.entries(target.values||{})}[Symbol.iterator](){return this.entries[Symbol.iterator]()}}});
   vm.runInContext(source,context);vm.runInContext('initData="synthetic";render=()=>{};',context);

@@ -3,69 +3,100 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0e151d">
+  <meta name="theme-color" content="#101114">
   <title>АвтоДоктор — Гараж</title>
   <link rel="stylesheet" href="/app/style.css">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
   <script defer src="/app/app.js"></script>
+  <script defer src="/app/tools.js"></script>
 </head>
 <body>
   <main class="shell">
     <header class="top">
-      <div class="brand"><div class="brand-icon" aria-hidden="true">AD</div><div><h1>АвтоДоктор</h1><p>Мой цифровой гараж</p></div></div>
-      <button id="refresh" class="icon-button" aria-label="Обновить данные" title="Обновить">↻</button>
+      <div class="brand"><div class="brand-icon" aria-hidden="true"><span>A</span><i></i></div><div><h1>АвтоДоктор<span>.</span></h1><p>Твой автомобиль под контролем</p></div></div>
+      <div class="top-actions"><button id="theme" class="icon-button" aria-label="Сменить тему" title="Сменить тему">☀</button><button id="refresh" class="icon-button" aria-label="Обновить данные" title="Обновить">↻</button></div>
     </header>
-    <div id="status" role="status" aria-live="polite" class="status"><span>Загрузка гаража…</span></div>
+    <div id="status" role="status" aria-live="polite" class="status">Загрузка гаража…</div>
+    <section id="loading" class="skeleton" aria-hidden="true"><div></div><div></div><div></div></section>
     <section id="no-session" class="card empty" hidden>
-      <div class="empty-icon">AD</div><h2>Открой свой гараж</h2>
-      <p>Запусти АвтоДоктор в Telegram и нажми «Цифровой гараж». Так мы получим доступ только к твоим автомобилям.</p>
+      <div class="empty-icon" aria-hidden="true">A.</div><h2>Открой свой гараж</h2>
+      <p>Открой приложение из чата АвтоДоктора в Telegram, чтобы увидеть свои автомобили.</p>
+      <a class="primary" href="https://t.me/autodoctor1_bot">Открыть АвтоДоктор</a>
     </section>
-    <section id="no-cars" class="card empty" hidden><h2>Гараж пока пуст</h2><p>Добавь первый автомобиль в чате АвтоДоктора. Он появится здесь автоматически.</p><button class="primary" data-close>Вернуться в чат</button></section>
+    <section id="no-cars" class="card empty" hidden><div class="empty-icon" aria-hidden="true">+</div><h2>Твоя первая машина</h2><p>Добавь автомобиль, чтобы сохранять диагностики, расходы и обслуживание в одном месте.</p><button class="primary" id="empty-add" data-form="add_car">Добавить автомобиль</button><button class="secondary" data-chat="diagnose">Диагностика без гаража</button></section>
     <div id="workspace" hidden>
-      <section class="car-card">
-        <div class="car-card-top"><span class="overline">АКТИВНЫЙ АВТОМОБИЛЬ</span><span id="car-count" class="count"></span></div>
+      <section class="car-card" aria-label="Выбранный автомобиль">
+        <div class="car-card-top"><span class="overline"><i class="live-dot"></i> Мой автомобиль</span><button class="quiet car-add" data-form="add_car" aria-label="Добавить автомобиль">+ Авто</button></div>
         <div class="select-wrap"><label class="sr-only" for="car-select">Автомобиль</label><select id="car-select"></select></div>
-        <p id="car-metadata"></p>
+        <div class="car-meta"><p id="car-metadata"></p><button class="quiet" data-form="edit_car">Изменить</button></div>
         <div class="odometer"><div><span class="muted">Текущий пробег</span><strong id="odometer">—</strong></div><button id="change-km" class="secondary">Обновить пробег</button></div>
+        <div class="car-bottom"><div id="car-count" class="count"></div><button class="text-btn" data-tool="car_photo">Фото авто</button></div><img id="car-photo" alt="Фото выбранного автомобиля" hidden>
       </section>
       <nav class="tabs" role="tablist" aria-label="Разделы гаража">
-        <button id="nav-garage" role="tab" type="button" data-tab="garage" class="active" aria-selected="true" aria-controls="tab-garage">Обзор</button>
-        <button id="nav-costs" role="tab" type="button" data-tab="costs" aria-selected="false" aria-controls="tab-costs" tabindex="-1">Расходы</button>
-        <button id="nav-history" role="tab" type="button" data-tab="history" aria-selected="false" aria-controls="tab-history" tabindex="-1">История</button>
-        <button id="nav-maintenance" role="tab" type="button" data-tab="maintenance" aria-selected="false" aria-controls="tab-maintenance" tabindex="-1">ТО</button>
+        <button id="nav-garage" role="tab" type="button" data-tab="garage" class="active" aria-selected="true" aria-controls="tab-garage"><span aria-hidden="true" class="nav-icon">⌂</span>Гараж</button>
+        <button id="nav-diagnosis" role="tab" type="button" data-tab="diagnosis" aria-selected="false" aria-controls="tab-diagnosis" tabindex="-1"><span aria-hidden="true" class="nav-icon wave">⌁</span>Проверка</button>
+        <button id="nav-costs" role="tab" type="button" data-tab="costs" aria-selected="false" aria-controls="tab-costs" tabindex="-1"><span aria-hidden="true" class="nav-icon">₽</span>Расходы</button>
+        <button id="nav-history" role="tab" type="button" data-tab="history" aria-selected="false" aria-controls="tab-history" tabindex="-1"><span aria-hidden="true" class="nav-icon">≡</span>История</button>
+        <button id="nav-maintenance" role="tab" type="button" data-tab="maintenance" aria-selected="false" aria-controls="tab-maintenance" tabindex="-1"><span aria-hidden="true" class="nav-icon">◷</span>ТО</button>
       </nav>
       <section id="tab-garage" role="tabpanel" aria-labelledby="nav-garage" class="tab-panel">
+        <article class="diagnosis-hero"><div class="signal-icon" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><div><h2>Что-то не так с машиной?</h2><p>Разберём симптомы и подскажем следующий шаг.</p></div><button class="primary" data-open="diagnosis">Начать диагностику <span aria-hidden="true">→</span></button></article>
+        <div class="section-head inline-head"><h2>Ближайшее ТО</h2><button class="text-btn" data-open="maintenance">Все планы →</button></div>
+        <article class="card plan-preview"><div id="next-plan"></div></article>
+        <div class="section-head inline-head"><h2>Быстрые действия</h2></div>
+        <div class="quick-grid"><button data-form="service"><span class="quick-symbol" aria-hidden="true">+</span><span>Записать ремонт</span></button><button data-form="fuel"><span class="quick-symbol" aria-hidden="true">↗</span><span>Заправка</span></button><button data-form="plan"><span class="quick-symbol" aria-hidden="true">◷</span><span>Напомнить о ТО</span></button></div>
+        <div class="section-head inline-head"><h2>Статистика автомобиля</h2></div>
         <div class="grid">
           <article class="card metric"><span>Диагностики</span><strong id="diag-count">—</strong><small>За всё время</small></article>
           <article class="card metric"><span>Обслуживание</span><strong id="service-count">—</strong><small>Записей в истории</small></article>
           <article class="card metric"><span>Расход топлива</span><strong id="fuel-rate">—</strong><small>л / 100 км · последний цикл</small></article>
           <article class="card metric"><span>Заправки</span><strong id="fuel-count">—</strong><small>За всё время</small></article>
         </div>
-        <article class="card"><div class="section-head"><h2>Ближайшее ТО</h2><button class="text-btn" data-open="maintenance">Все планы →</button></div><div id="next-plan"></div></article>
-        <article class="card"><div class="section-head"><h2>Пробег</h2><span class="muted">Записи до 6 дат</span></div><div id="mileage-chart"></div></article>
-        <article class="card"><div class="section-head"><h2>Быстрые действия</h2></div><div class="actions"><button class="primary" data-form="service">+ Записать ремонт</button><button class="secondary" data-form="plan">+ Напомнить о ТО</button></div></article>
+        <article class="card"><div class="section-head"><h2>История пробега</h2><span class="muted">До 6 дат</span></div><div id="mileage-chart"></div></article>
+      </section>
+      <section id="tab-diagnosis" role="tabpanel" aria-labelledby="nav-diagnosis" class="tab-panel" hidden>
+        <div class="panel-intro"><h2>Диагностика</h2><p>Выбери, что у тебя есть, и получи предварительную оценку.</p></div>
+        <button class="diagnosis-option" data-tool="diag" data-kind="text"><span class="action-icon" aria-hidden="true">≋</span><span><strong>Описание проблемы</strong><small>Что случилось и при каких условиях?</small></span><b aria-hidden="true">›</b></button>
+        <button class="diagnosis-option" data-tool="diag" data-kind="sound"><span class="action-icon" aria-hidden="true">⌁</span><span><strong>Анализ звука</strong><small>Аудио, голосовое или видео до 20 МБ</small></span><b aria-hidden="true">›</b></button>
+        <button class="diagnosis-option" data-tool="diag" data-kind="photo"><span class="action-icon" aria-hidden="true">▣</span><span><strong>Фото автомобиля</strong><small>Деталь или панель приборов</small></span><b aria-hidden="true">›</b></button>
+        <button class="diagnosis-option" data-tool="diag" data-kind="obd"><span class="action-icon" aria-hidden="true">#</span><span><strong>Коды ошибок OBD-II</strong><small>Введи код со сканера</small></span><b aria-hidden="true">›</b></button>
+        <div class="section-head inline-head"><h2>Помощник водителя</h2></div>
+        <div class="tool-grid"><button data-tool="assistant"><span class="quick-symbol" aria-hidden="true">?</span><strong>С чего начать</strong><small>Пошаговые вопросы</small></button><button data-tool="systems"><span class="quick-symbol" aria-hidden="true">▤</span><strong>Узлы автомобиля</strong><small>Выбери область</small></button><button data-tool="lights"><span class="quick-symbol" aria-hidden="true">!</span><strong>Индикаторы</strong><small>Что означает значок</small></button><button data-tool="parts"><span class="quick-symbol" aria-hidden="true">↗</span><strong>Запчасти</strong><small>Поиск и запрос продавцу</small></button></div>
+        <article class="card help-card"><div><h2>Помощь в дороге</h2><p>Если сомневаешься в безопасности поездки — остановись там, где это безопасно, и обратись за помощью.</p></div><button class="secondary" data-chat="road">Открыть помощь</button></article>
+        <button class="text-btn" data-tool="limits">Посмотреть остаток проверок →</button>
+        <p class="muted">Диагностика предварительная. Не воспроизводи неисправность ради записи.</p>
       </section>
       <section id="tab-costs" role="tabpanel" aria-labelledby="nav-costs" class="tab-panel" hidden>
-        <article class="card"><div class="section-head"><h2>Расходы за 6 месяцев</h2><label class="sr-only" for="currency">Валюта</label><select id="currency"></select></div><p class="muted" id="cost-total"></p><div id="cost-chart"></div><div class="legend"><span><i class="fuel-dot"></i>Топливо</span><span><i class="service-dot"></i>Ремонт и ТО</span></div></article>
+        <div class="panel-intro"><h2>Расходы</h2><p>Сколько стоит содержание выбранной машины.</p></div>
+        <article class="card expense-card"><div class="section-head"><h2>За 6 месяцев</h2><label class="sr-only" for="currency">Валюта</label><select id="currency"></select></div><p id="cost-total" class="expense-total"></p><div id="cost-chart"></div><div class="legend"><span><i class="fuel-dot"></i>Топливо</span><span><i class="service-dot"></i>Ремонт и ТО</span></div></article>
+        <div class="actions"><button class="primary" data-form="fuel">+ Заправка</button><button class="secondary" data-form="service">+ Ремонт и ТО</button></div>
+        <button class="diagnosis-option" data-tool="estimate"><span class="action-icon" aria-hidden="true">₽</span><span><strong>Калькулятор ремонта</strong><small>Запчасти, работа и резерв по своим ценам</small></span><b aria-hidden="true">›</b></button>
         <article class="card"><div class="section-head"><h2>Расход на 100 км</h2></div><p class="muted">По завершённым циклам между полными баками.</p><div id="fuel-chart"></div></article>
       </section>
       <section id="tab-history" role="tabpanel" aria-labelledby="nav-history" class="tab-panel" hidden>
-        <article class="card"><div class="section-head"><h2>Последние события</h2><button class="text-btn" data-form="service">+ Запись</button></div><label class="sr-only" for="history-filter">Фильтр истории</label><select id="history-filter"><option value="all">Все события</option><option value="service">Ремонт и ТО</option><option value="diag">Диагностика</option></select><div id="history-list"></div><p class="muted">До 24 последних записей. Полная история — в чате.</p></article>
+        <div class="panel-intro"><h2>История</h2><p>Последние события по выбранной машине.</p></div>
+        <div class="actions"><button class="primary" data-tool="book">Сервисная книжка</button><button class="secondary" data-tool="report">Отчёт PDF</button></div>
+        <article class="card"><div class="section-head"><h2>Журнал</h2><button class="text-btn" data-form="service">+ Запись</button></div><div class="history-controls"><label class="sr-only" for="history-search">Поиск по истории</label><input id="history-search" type="search" placeholder="Поиск по истории" autocomplete="off"><label class="sr-only" for="history-filter">Фильтр истории</label><select id="history-filter"><option value="all">Все события</option><option value="service">Ремонт и ТО</option><option value="diag">Диагностика</option><option value="fuel">Заправки</option></select></div><div id="history-list"></div><p class="muted footnote">До 24 последних записей. Полная история — в чате.</p></article>
       </section>
       <section id="tab-maintenance" role="tabpanel" aria-labelledby="nav-maintenance" class="tab-panel" hidden>
-        <article class="card"><div class="section-head"><h2>Напоминания о ТО</h2><button class="text-btn" data-form="plan">+ Новое</button></div><div id="plan-list"></div><p class="muted">Напоминания придут в Telegram по дате или пробегу. Завершение и удаление — в чате.</p></article>
+        <div class="panel-intro"><h2>Обслуживание</h2><p>Планы по дате и пробегу. Напоминания придут в Telegram.</p></div>
+        <article class="card"><div class="section-head"><h2>Активные напоминания</h2><button class="text-btn" data-form="plan">+ Новое</button></div><div id="plan-list"></div></article>
+        <button class="primary" data-form="plan">Запланировать ТО</button><button class="secondary" data-tool="book">Открыть сервисную книжку</button>
       </section>
-      <footer><button class="text-btn" data-close>← Вернуться к чату</button><small>Данные видны только тебе. Диагностика не заменяет осмотр в сервисе.</small></footer>
+      <footer><button class="text-btn" data-close>← Вернуться к чату</button><small>Данные видны только тебе.</small></footer>
     </div>
   </main>
   <dialog id="edit-dialog" aria-labelledby="form-title" aria-describedby="form-car">
     <form id="edit-form">
-      <div class="section-head"><h2 id="form-title"></h2><button type="button" class="icon-button" id="close-dialog" aria-label="Закрыть">×</button></div>
+      <div class="sheet-grip" aria-hidden="true"></div><div class="section-head"><h2 id="form-title"></h2><button type="button" class="icon-button" id="close-dialog" aria-label="Закрыть">×</button></div>
       <p id="form-car" class="muted"></p>
       <div id="form-fields"></div>
       <div id="form-error" class="error" role="alert" hidden></div>
       <button id="submit" class="primary" type="submit">Сохранить</button>
     </form>
+  </dialog>
+  <dialog id="tool-dialog" aria-labelledby="tool-title" aria-describedby="tool-car">
+    <div class="tool-sheet"><div class="sheet-grip" aria-hidden="true"></div><div class="section-head"><h2 id="tool-title"></h2><button class="icon-button" id="tool-close" aria-label="Закрыть инструмент">×</button></div><p class="muted" id="tool-car"></p><div id="tool-body"></div><div id="tool-error" class="error" role="alert" hidden></div></div>
   </dialog>
 </body>
 </html>
