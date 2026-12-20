@@ -17,13 +17,16 @@
       <div class="top-actions"><button id="theme" class="icon-button" aria-label="Сменить тему" title="Сменить тему">☀</button><button id="refresh" class="icon-button" aria-label="Обновить данные" title="Обновить">↻</button></div>
     </header>
     <div id="status" role="status" aria-live="polite" class="status">Загрузка гаража…</div>
+    <aside id="connection" class="connection" role="status" aria-live="polite" hidden></aside>
+    <button id="retry-view" class="secondary recovery-action" type="button" hidden>Повторить загрузку</button>
+    <aside id="chat-fallback" class="card chat-fallback" hidden><p>Если переход не открылся, используй ссылку.</p><a id="chat-fallback-link" class="primary" href="https://t.me/autodoctor1_bot" target="_blank" rel="noopener noreferrer">Перейти в Telegram</a></aside>
     <section id="loading" class="skeleton" aria-hidden="true"><div></div><div></div><div></div></section>
     <section id="no-session" class="card empty" hidden>
       <div class="empty-icon" aria-hidden="true">A.</div><h2>Открой свой гараж</h2>
       <p>Открой приложение из чата АвтоДоктора в Telegram, чтобы увидеть свои автомобили.</p>
       <a class="primary" href="https://t.me/autodoctor1_bot">Открыть АвтоДоктор</a>
     </section>
-    <section id="no-cars" class="card empty" hidden><div class="empty-icon" aria-hidden="true">+</div><h2>Твоя первая машина</h2><p>Добавь автомобиль, чтобы сохранять диагностики, расходы и обслуживание в одном месте.</p><button class="primary" id="empty-add" data-form="add_car">Добавить автомобиль</button><button class="secondary" data-chat="diagnose">Диагностика без гаража</button></section>
+    <section id="no-cars" class="card empty" hidden><div class="empty-icon" aria-hidden="true">+</div><h2>Твоя первая машина</h2><p>Добавь автомобиль, чтобы сохранять диагностики, расходы и обслуживание в одном месте.</p><button class="primary" id="empty-add" data-form="add_car">Добавить автомобиль</button><button class="secondary" data-chat="diagnose">Диагностика без гаража</button><button class="text-btn" data-close>← Вернуться к чату</button></section>
     <div id="workspace" hidden>
       <section class="car-card" aria-label="Выбранный автомобиль">
         <div class="car-card-top"><span class="overline"><i class="live-dot"></i> Мой автомобиль</span><button class="quiet car-add" data-form="add_car" aria-label="Добавить автомобиль">+ Авто</button></div>
@@ -39,6 +42,7 @@
         <button id="nav-history" role="tab" type="button" data-tab="history" aria-selected="false" aria-controls="tab-history" tabindex="-1"><span aria-hidden="true" class="nav-icon">≡</span>История</button>
         <button id="nav-maintenance" role="tab" type="button" data-tab="maintenance" aria-selected="false" aria-controls="tab-maintenance" tabindex="-1"><span aria-hidden="true" class="nav-icon">◷</span>ТО</button>
       </nav>
+      <button id="nav-back" class="text-btn nav-back" type="button" hidden>‹ Назад</button>
       <section id="tab-garage" role="tabpanel" aria-labelledby="nav-garage" class="tab-panel">
         <article class="diagnosis-hero"><div class="signal-icon" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><div><h2>Что-то не так с машиной?</h2><p>Разберём симптомы и подскажем следующий шаг.</p></div><button class="primary" data-open="diagnosis">Начать диагностику <span aria-hidden="true">→</span></button></article>
         <div class="section-head inline-head"><h2>Ближайшее ТО</h2><button class="text-btn" data-open="maintenance">Все планы →</button></div>
@@ -76,7 +80,7 @@
       <section id="tab-history" role="tabpanel" aria-labelledby="nav-history" class="tab-panel" hidden>
         <div class="panel-intro"><h2>История</h2><p>Последние события по выбранной машине.</p></div>
         <div class="actions"><button class="primary" data-tool="book">Сервисная книжка</button><button class="secondary" data-tool="report">Отчёт PDF</button></div>
-        <article class="card"><div class="section-head"><h2>Журнал</h2><button class="text-btn" data-form="service">+ Запись</button></div><div class="history-controls"><label class="sr-only" for="history-search">Поиск по истории</label><input id="history-search" type="search" placeholder="Поиск по истории" autocomplete="off"><label class="sr-only" for="history-filter">Фильтр истории</label><select id="history-filter"><option value="all">Все события</option><option value="service">Ремонт и ТО</option><option value="diag">Диагностика</option><option value="fuel">Заправки</option></select></div><div id="history-list"></div><p class="muted footnote">До 24 последних записей. Полная история — в чате.</p></article>
+        <article class="card"><div class="section-head"><h2>Журнал</h2><button class="text-btn" data-form="service">+ Запись</button></div><div class="history-controls"><label class="sr-only" for="history-search">Поиск по истории</label><input id="history-search" type="search" placeholder="Поиск по истории" autocomplete="off"><label class="sr-only" for="history-filter">Фильтр истории</label><select id="history-filter"><option value="all">Все события</option><option value="service">Ремонт и ТО</option><option value="diag">Диагностика</option><option value="fuel">Заправки</option></select></div><div id="history-list"></div><p class="muted footnote">До 24 последних записей.</p><button class="text-btn" data-chat="history">Открыть полную историю в чате →</button></article>
       </section>
       <section id="tab-maintenance" role="tabpanel" aria-labelledby="nav-maintenance" class="tab-panel" hidden>
         <div class="panel-intro"><h2>Обслуживание</h2><p>Планы по дате и пробегу. Напоминания придут в Telegram.</p></div>
@@ -96,7 +100,7 @@
     </form>
   </dialog>
   <dialog id="tool-dialog" aria-labelledby="tool-title" aria-describedby="tool-car">
-    <div class="tool-sheet"><div class="sheet-grip" aria-hidden="true"></div><div class="section-head"><h2 id="tool-title"></h2><button class="icon-button" id="tool-close" aria-label="Закрыть инструмент">×</button></div><p class="muted" id="tool-car"></p><div id="tool-body"></div><div id="tool-error" class="error" role="alert" hidden></div></div>
+    <div class="tool-sheet"><div class="sheet-grip" aria-hidden="true"></div><div class="section-head"><h2 id="tool-title"></h2><button class="icon-button" id="tool-close" aria-label="Закрыть инструмент">×</button></div><button id="tool-back" class="text-btn nav-back" type="button" hidden>‹ Назад</button><p class="muted" id="tool-car"></p><div id="tool-body"></div><div id="tool-error" class="error" role="alert" hidden></div><button id="tool-retry" class="secondary" type="button" hidden>Повторить загрузку</button></div>
   </dialog>
 </body>
 </html>
