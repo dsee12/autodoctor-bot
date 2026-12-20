@@ -94,6 +94,17 @@ class GarageMax(unittest.IsolatedAsyncioTestCase):
             status,r=await self.api(client,action='report',car=1);self.assertEqual(status,200,r);pdf=base64.b64decode(r['pdf']);self.assertTrue(pdf.startswith(b'%PDF'));self.assertGreater(len(pdf),5000)
             status,r=await self.api(client,uid=2,action='report',car=1);self.assertEqual(status,400,r)
             status,r=await self.up(client,car=1,kind='remove_car_photo');self.assertEqual(status,200,r);self.assertIsNone(r['photo'])
+    async def test_full_journal_authenticated_api_pages_and_search(self):
+        with m.db() as c:
+            for n in range(32):
+                c.execute("INSERT INTO service_records(user_id,car_id,title,details,date) VALUES(1,1,?,?,?)",(f"Ремонт {n}","деталь","2026-12-20"))
+            c.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(1,1,'Старая замена масла','2025-01-03')")
+            c.execute("INSERT INTO service_records(user_id,car_id,title,date) VALUES(2,2,'OTHER_SECRET','2025-01-03')")
+        async with TestClient(TestServer(self.app())) as client:
+            code,r=await self.api(client,action='history_page',car=1);self.assertEqual(code,200,r);self.assertEqual(len(r['records']),15);self.assertIsNotNone(r['next'])
+            code,r=await self.api(client,action='history_page',car=1,cursor=r['next']);self.assertEqual(code,200,r);self.assertEqual(len(r['records']),15)
+            code,r=await self.api(client,action='history_page',car=1,query='МАСЛА');self.assertEqual(code,200,r);self.assertEqual([x['title'] for x in r['records']],['Старая замена масла'])
+            code,r=await self.api(client,uid=2,action='history_page',car=1);self.assertEqual(code,400,r)
     async def test_upload_gate_rejects_bad_owner_and_cleans_failed_job(self):
         async with TestClient(TestServer(self.app())) as client:
             data=dict(car=1,kind='sound',symptoms='Свист',external=False,operation='a'*32)
