@@ -258,7 +258,7 @@ class DiagnosticEngine:
         warnings=self.critical(symptoms)
         if warnings:
             return {'critical':True,'analysis':plain(driver.first_action(symptoms,warnings)),'saved':False,**self.limits(uid)}
-        if kind=='photo' and not external:raise ValueError('Для распознавания фото требуется отдельное согласие на передачу уменьшенного снимка сервису анализа.')
+        if kind=='photo' and not external:raise ValueError('Для распознавания фото подтверди передачу уменьшенного снимка партнёру по обработке данных.')
         self.validate_vehicle(car,symptoms)
         if self.limits(uid)['limits'][kind]<=0 and not (kind=='text' and self.bonus_balance(uid)>0):raise ValueError('Дневной лимит этого вида проверок исчерпан.')
         image=None;measurement='';features=None;note=''
