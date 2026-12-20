@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+import tempfile
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,7 @@ from urllib.parse import parse_qsl, urlsplit
 from aiohttp import web
 import advanced
 import extras
+import garage_tools
 
 STATIC = Path(__file__).resolve().parent / "webapp"
 MAX_AGE = 3600
@@ -78,6 +80,7 @@ def init(conn):
     CREATE INDEX IF NOT EXISTS miniapp_diagnostic_date ON diagnostics(user_id,car_id,created_at);
     CREATE INDEX IF NOT EXISTS miniapp_fuel_date ON fuel_records(uid,car_id,created);
     """)
+    garage_tools.init(conn)
     # Existing operation receipts remain valid and no user data is rewritten.
     if "payload_hash" not in {row[1] for row in conn.execute("PRAGMA table_info(miniapp_ops)")}:
         conn.execute("ALTER TABLE miniapp_ops ADD COLUMN payload_hash TEXT")
@@ -150,11 +153,11 @@ def plans(conn,uid,cid):
 def snapshot(conn,uid,requested=None,car_limit=None):
     # Every query scopes by the verified UID. Never return file paths, IDs of other
     # users, bot credentials, raw payment records, support messages or VIN.
-    rows=conn.execute("""SELECT c.*,s.selected_car_id FROM cars c
+    rows=conn.execute("""SELECT c.*,s.selected_car_id,EXISTS(SELECT 1 FROM garage_photos p WHERE p.uid=c.user_id AND p.car_id=c.id) has_photo FROM cars c
         LEFT JOIN user_settings s ON s.user_id=c.user_id
         WHERE c.user_id=? ORDER BY c.id DESC LIMIT 50""",(uid,)).fetchall()
     cars=[dict(id=r["id"],name=short(r["name"]),make=short(r["make"]),model=short(r["model"]),
-        year=short(r["year"],4),engine=short(r["engine"],100),mileage=mileage(r["mileage"])) for r in rows]
+        year=short(r["year"],4),engine=short(r["engine"],100),mileage=mileage(r["mileage"]),hasPhoto=bool(r["has_photo"])) for r in rows]
     selected=next((r for r in rows if r["id"]==r["selected_car_id"]),rows[0] if rows else None)
     if requested is not None:
         selected=next((r for r in rows if r["id"]==requested),None)
@@ -330,8 +333,9 @@ def perform(conn,uid,data,car_limit=None):
     return snapshot(conn,uid,cid,car_limit)
 
 
-def make_app(token,db_factory,car_limit=None):
+def make_app(token,db_factory,car_limit=None,diagnostics=None):
     gate=asyncio.Semaphore(2)
+    upload_gate=asyncio.Semaphore(1)
     global_count=[0,0]
     user_counts={}
     workers=set()
@@ -350,17 +354,26 @@ def make_app(token,db_factory,car_limit=None):
             response=web.json_response({"error":"Гараж временно недоступен. Повтори позже."},status=503)
         response.headers.update({
             "Cache-Control":"no-store", "X-Content-Type-Options":"nosniff", "Referrer-Policy":"no-referrer",
-            "Content-Security-Policy":"default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org",
+            "Content-Security-Policy":"default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org",
             "Permissions-Policy":"camera=(), microphone=(), geolocation=()",
         })
         return response
 
     app=web.Application(client_max_size=16*1024,middlewares=[safeguards])
     async def asset(request):
-        name={"/app":"index.html","/app/":"index.html","/app/style.css":"style.css","/app/app.js":"app.js","/app/catalog.json":"catalog.json"}.get(request.path)
+        name={"/app":"index.html","/app/":"index.html","/app/style.css":"style.css","/app/app.js":"app.js","/app/catalog.json":"catalog.json","/app/tools.js":"tools.js"}.get(request.path)
         if not name:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC/name)
+
+    def budget(uid):
+        tick=int(time.monotonic()//60)
+        if global_count[0]!=tick:
+            global_count[:]=[tick,0];user_counts.clear()
+        return 60-int(time.monotonic())%60 if user_counts.get(uid,0)>=30 or global_count[1]>=240 else 0
+
+    def count(uid):
+        user_counts[uid]=user_counts.get(uid,0)+1;global_count[1]+=1
 
     async def api(request):
         if request.content_type!="application/json":
@@ -374,20 +387,18 @@ def make_app(token,db_factory,car_limit=None):
             return web.json_response({"error":"Открой приложение заново через Telegram."},status=401)
         # Static resources and unauthenticated traffic cannot spend the shared
         # authenticated work budget. No trust in arbitrary forwarded IP headers.
-        tick=int(time.monotonic()//60)
-        if global_count[0]!=tick:
-            global_count[:]=[tick,0];user_counts.clear()
-        wait=60-int(time.monotonic())%60
-        if user_counts.get(uid,0)>=30 or global_count[1]>=240:
-            return throttled(wait)
-        if gate.locked():
-            return throttled(2)
-        await gate.acquire()
-        user_counts[uid]=user_counts.get(uid,0)+1
-        global_count[1]+=1
+        wait=budget(uid)
+        if wait:return throttled(wait)
+        if gate.locked():return throttled(2)
+        await gate.acquire();count(uid)
         def work():
             with db_factory() as conn:
-                return perform(conn,uid,data,car_limit)
+                action=data.get("action")
+                if isinstance(action,str) and action in garage_tools.TOOL_ACTIONS:
+                    return garage_tools.perform_tool(conn,uid,data,diagnostics)
+                result=perform(conn,uid,data,car_limit)
+                result["diagnosticEnabled"]=diagnostics is not None
+                return result
         # A disconnected client must not release a slot while its SQLite thread
         # is still running. Keep the worker alive until commit/rollback completes.
         task=asyncio.create_task(asyncio.to_thread(work))
@@ -404,19 +415,95 @@ def make_app(token,db_factory,car_limit=None):
             return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
         return web.json_response(result)
 
-    for path in ("/app","/app/","/app/style.css","/app/app.js","/app/catalog.json"):
+    async def upload(request):
+        try:uid=validate_init_data(request.headers.get("X-Telegram-Init-Data"),token)
+        except (ValueError,TypeError,UnicodeError):
+            return web.json_response({"error":"Открой приложение заново через Telegram."},status=401)
+        if request.content_type!="multipart/form-data":
+            return web.json_response({"error":"Неверный формат."},status=415)
+        if request.content_length is not None and request.content_length>garage_tools.MAX_MEDIA+65536:
+            return web.json_response({"error":"Файл больше 20 МБ."},status=413)
+        wait=budget(uid)
+        if wait:return throttled(wait)
+        if upload_gate.locked() or gate.locked():return throttled(3)
+        await upload_gate.acquire();await gate.acquire();count(uid)
+
+        async def work():
+            with tempfile.TemporaryDirectory(prefix="ad-web-") as temp:
+                async def receive():
+                    reader=await request.multipart();meta=await reader.next()
+                    if not meta or meta.name!="meta" or meta.filename:raise ValueError("Неверный формат.")
+                    raw=bytearray()
+                    while True:
+                        chunk=await meta.read_chunk(8192)
+                        if not chunk:break
+                        raw.extend(chunk)
+                        if len(raw)>8192:raise ValueError("Слишком длинное описание.")
+                    data=json.loads(raw)
+                    if not isinstance(data,dict):raise ValueError("Неверный формат.")
+                    cid=data.get("car");kind=data.get("kind")
+                    if kind not in ("text","sound","photo","car_photo","remove_car_photo"):raise ValueError("Неверный тип файла.")
+                    if kind in ("text","sound","photo") and diagnostics is None:raise ValueError("Диагностика пока доступна в чате.")
+                    # Reject a mismatching owner before accepting any file bytes.
+                    def check_owner():
+                        with db_factory() as conn:garage_tools.owned(conn,uid,cid)
+                    await asyncio.to_thread(check_owner)
+                    path=None;digest=""
+                    part=await reader.next()
+                    if kind in ("sound","photo","car_photo"):
+                        if not part or part.name!="file":raise ValueError("Выбери файл.")
+                        path=Path(temp)/"upload.bin";hasher=hashlib.sha256();size=0
+                        maximum=garage_tools.MAX_CAR_PHOTO if kind=="car_photo" else garage_tools.MAX_MEDIA
+                        with path.open("xb") as out:
+                            path.chmod(0o600)
+                            while True:
+                                chunk=await part.read_chunk(65536)
+                                if not chunk:break
+                                size+=len(chunk)
+                                if size>maximum:raise ValueError("Файл слишком большой.")
+                                out.write(chunk);hasher.update(chunk)
+                        if not size:raise ValueError("Файл пуст.")
+                        digest=hasher.hexdigest()
+                        part=await reader.next()
+                    if part is not None:raise ValueError("Лишнее содержимое запроса.")
+                    return data,path,digest
+                try:data,path,digest=await asyncio.wait_for(receive(),timeout=40)
+                except asyncio.TimeoutError:raise ValueError("Загрузка заняла слишком много времени. Повтори позже.") from None
+                except (json.JSONDecodeError,UnicodeError,AssertionError):raise ValueError("Неверный формат загрузки.") from None
+                kind=data["kind"];cid=data["car"]
+                if kind in ("car_photo","remove_car_photo"):
+                    if kind=="car_photo":
+                        try:jpeg=await asyncio.to_thread(garage_tools.photo_preview,path)
+                        except Exception:raise ValueError("Не удалось прочитать фото. Выбери JPEG, PNG или WebP до 5 МБ.") from None
+                    else:jpeg=None
+                    def save():
+                        with db_factory() as conn:return garage_tools.save_photo(conn,uid,cid,jpeg)
+                    return await asyncio.to_thread(save)
+                return await diagnostics.run(uid,cid,kind,data.get("symptoms",""),data.get("operation"),data.get("external"),path,digest)
+
+        task=asyncio.create_task(work());workers.add(task)
+        def finished(done):
+            workers.discard(done);gate.release();upload_gate.release()
+            if not done.cancelled():done.exception()
+        task.add_done_callback(finished)
+        try:result=await asyncio.shield(task)
+        except ValueError as exc:return web.json_response({"error":str(exc) or "Проверь данные."},status=400)
+        return web.json_response(result)
+
+    for path in ("/app","/app/","/app/style.css","/app/app.js","/app/catalog.json","/app/tools.js"):
         app.router.add_get(path,asset)
     app.router.add_post("/app/api",api)
+    app.router.add_post("/app/upload",upload)
     return app
 
 
-async def start(token,db_factory,car_limit=None):
+async def start(token,db_factory,car_limit=None,diagnostics=None):
     if not app_url():
         return None
     value=os.getenv("PORT","")
     if not re.fullmatch(r"[0-9]{1,5}",value) or not 1024<=int(value)<=65535:
         return None
-    runner=web.AppRunner(make_app(token,db_factory,car_limit),access_log=None,shutdown_timeout=5)
+    runner=web.AppRunner(make_app(token,db_factory,car_limit,diagnostics),access_log=None,shutdown_timeout=5)
     await runner.setup()
     try:
         await web.TCPSite(runner,"0.0.0.0",int(value)).start()
